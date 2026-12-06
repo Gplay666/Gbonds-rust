@@ -43,11 +43,13 @@ cargo install --path . --locked
 Cargo puts the binary in `~/.cargo/bin`.
 
 Linux is tested. macOS uses the same Unix socket transport. Windows playback
-uses mpv named pipes and keeps its cache in `%APPDATA%\gbonds`. The installer and
-the named-pipe transport have been exercised under Wine; physical Windows
-hardware has not been tested yet. The live equalizer uses PulseAudio or
-PipeWire, so on Windows and stock macOS it stays at the quiet baseline until a
-native loopback source is added.
+uses overlapped named-pipe IPC and keeps its cache in `%APPDATA%\gbonds`. The
+installer, bundled tools, scanning, and playback have been exercised under Wine;
+please report anything that still misbehaves on physical Windows hardware. Set
+`GBONDS_PLAYER_LOG=1` to write a playback/MPV diagnostic log to
+`%TEMP%\gbonds-player.log`. The live equalizer uses PulseAudio or PipeWire, so
+on Windows and stock macOS it stays at the quiet baseline until a native
+loopback source is added.
 
 On Windows, run `gbonds-<version>-setup.exe` on 64-bit Windows 10 or 11. The
 installer is per-user and does not need administrator rights. It bundles mpv,
@@ -115,6 +117,7 @@ GBONDS_BACKGROUND      force dark or light detection
 GBONDS_COVER           static, spin, or disc
 GBONDS_COVER_RENDER    ascii, pixel, or hd
 GBONDS_MPV_AO          mpv audio output (null for silence)
+GBONDS_PLAYER_LOG      playback diagnostics; 1 writes %TEMP%\gbonds-player.log
 GBONDS_EQ_DEVICE       equalizer monitor on PulseAudio/PipeWire (default: @DEFAULT_MONITOR@)
 GBONDS_BACKEND         null disables playback
 GBONDS_WATCH_INTERVAL  watcher poll interval in seconds

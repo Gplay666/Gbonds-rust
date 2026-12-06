@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "gbonds"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -568,6 +568,7 @@ dependencies = [
  "serde",
  "serde_json",
  "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

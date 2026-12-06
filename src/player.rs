@@ -4,8 +4,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,35 @@ use crate::rng::Rng;
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 const IPC_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Opt-in diagnostics. Set `GBONDS_PLAYER_LOG=1` to append to
+/// `%TEMP%\gbonds-player.log`, or set it to a file path.
+fn player_log(message: impl AsRef<str>) {
+    let Some(path) = player_log_path() else {
+        return;
+    };
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let _ = writeln!(file, "{}", message.as_ref());
+}
+
+fn player_log_path() -> Option<&'static PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let value = env::var_os("GBONDS_PLAYER_LOG")?;
+        if value.to_string_lossy() == "1" {
+            Some(env::temp_dir().join("gbonds-player.log"))
+        } else {
+            Some(PathBuf::from(value))
+        }
+    })
+    .as_ref()
+}
 
 #[derive(Clone, Debug)]
 pub struct PlayerError(pub String);
@@ -143,6 +172,7 @@ struct MpvBackend {
     process: Option<Child>,
     ipc: Option<MpvIpc>,
     ipc_path: Option<PathBuf>,
+    observed: Arc<RwLock<BackendState>>,
     started: bool,
 }
 
@@ -151,52 +181,340 @@ struct MpvBackend {
     reason: String,
 }
 
+/// A duplex named-pipe client using overlapped I/O. Windows serializes
+/// synchronous operations on a pipe handle: a blocking `ReadFile` prevents
+/// `WriteFile` from completing, which deadlocks an IPC client that reads and
+/// writes at the same time. Overlapped operations do not have that problem.
+#[cfg(windows)]
+mod win_pipe {
+    use std::io::{self, Read, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+    const WRITE_TIMEOUT: u32 = 2_000;
+
+    pub struct Pipe {
+        handle: HANDLE,
+        read_event: HANDLE,
+        write_event: HANDLE,
+    }
+
+    // The read and write halves are used from two threads at once, but each
+    // half owns its event and issues only one overlapped operation at a time.
+    unsafe impl Send for Pipe {}
+    unsafe impl Sync for Pipe {}
+
+    impl Pipe {
+        pub fn connect(path: &Path) -> io::Result<Arc<Self>> {
+            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            wide.push(0);
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let read_event = match create_event() {
+                Ok(event) => event,
+                Err(error) => {
+                    unsafe { CloseHandle(handle) };
+                    return Err(error);
+                }
+            };
+            let write_event = match create_event() {
+                Ok(event) => event,
+                Err(error) => {
+                    unsafe {
+                        CloseHandle(read_event);
+                        CloseHandle(handle);
+                    }
+                    return Err(error);
+                }
+            };
+            Ok(Arc::new(Self {
+                handle,
+                read_event,
+                write_event,
+            }))
+        }
+
+        fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            unsafe { ResetEvent(self.read_event) };
+            let mut overlapped = empty_overlapped(self.read_event);
+            let mut transferred = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle,
+                    buffer.as_mut_ptr(),
+                    buffer.len().min(u32::MAX as usize) as u32,
+                    &mut transferred,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                return Ok(transferred as usize);
+            }
+            let error = unsafe { GetLastError() };
+            if error == ERROR_BROKEN_PIPE {
+                return Ok(0);
+            }
+            if error != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(error as i32));
+            }
+            match self.wait(&mut overlapped, self.read_event, u32::MAX)? {
+                Some(count) => Ok(count as usize),
+                None => Ok(0),
+            }
+        }
+
+        fn write(&self, buffer: &[u8]) -> io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            unsafe { ResetEvent(self.write_event) };
+            let mut overlapped = empty_overlapped(self.write_event);
+            let mut transferred = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    self.handle,
+                    buffer.as_ptr(),
+                    buffer.len().min(u32::MAX as usize) as u32,
+                    &mut transferred,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                return Ok(transferred as usize);
+            }
+            let error = unsafe { GetLastError() };
+            if error != ERROR_IO_PENDING {
+                if error == ERROR_BROKEN_PIPE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "mpv closed the IPC pipe",
+                    ));
+                }
+                return Err(io::Error::from_raw_os_error(error as i32));
+            }
+            match self.wait(&mut overlapped, self.write_event, WRITE_TIMEOUT)? {
+                Some(count) => Ok(count as usize),
+                None => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "mpv is not reading the IPC pipe",
+                )),
+            }
+        }
+
+        /// Waits for an overlapped operation to finish. `None` means the pipe
+        /// was closed while the operation was pending. The `OVERLAPPED` lives
+        /// on the caller's stack, so this never returns while the kernel may
+        /// still touch it.
+        fn wait(
+            &self,
+            overlapped: &mut OVERLAPPED,
+            event: HANDLE,
+            timeout: u32,
+        ) -> io::Result<Option<u32>> {
+            let mut wait = unsafe { WaitForSingleObject(event, timeout) };
+            if wait != WAIT_OBJECT_0 {
+                // Cancel and wait for completion before the stack OVERLAPPED
+                // goes out of scope.
+                unsafe { CancelIoEx(self.handle, overlapped) };
+                wait = unsafe { WaitForSingleObject(event, u32::MAX) };
+                if wait != WAIT_OBJECT_0 {
+                    return Err(io::Error::other(format!(
+                        "named pipe I/O did not complete (wait {wait})"
+                    )));
+                }
+                return match timeout {
+                    u32::MAX => Ok(None),
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "named pipe I/O timed out",
+                    )),
+                };
+            }
+            let mut transferred = 0u32;
+            let ok = unsafe { GetOverlappedResult(self.handle, overlapped, &mut transferred, 0) };
+            if ok == 0 {
+                let error = unsafe { GetLastError() };
+                if error == ERROR_BROKEN_PIPE || error == ERROR_OPERATION_ABORTED {
+                    return Ok(None);
+                }
+                return Err(io::Error::from_raw_os_error(error as i32));
+            }
+            Ok(Some(transferred))
+        }
+    }
+
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.handle);
+                CloseHandle(self.read_event);
+                CloseHandle(self.write_event);
+            }
+        }
+    }
+
+    fn create_event() -> io::Result<HANDLE> {
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(event)
+    }
+
+    fn empty_overlapped(event: HANDLE) -> OVERLAPPED {
+        let mut overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+        overlapped.hEvent = event;
+        overlapped
+    }
+
+    pub struct Reader(pub Arc<Pipe>);
+
+    impl Read for Reader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    pub struct Writer(pub Arc<Pipe>);
+
+    impl Write for Writer {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.0.write(buffer)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+}
+
 /// mpv JSON IPC over a platform transport: a Unix socket on Unix and a named
-/// pipe on Windows. The reader runs on its own thread so requests can time out
-/// on both platforms instead of blocking the UI forever.
+/// pipe on Windows. mpv pushes observed properties as events, so the UI reads
+/// a cached snapshot instead of polling. Writes are queued to a dedicated
+/// thread and are never allowed to block the UI.
 struct MpvIpc {
-    writer: Box<dyn Write + Send>,
+    writer: SyncSender<Vec<u8>>,
     lines: Receiver<String>,
     request_id: u64,
 }
 
 impl MpvIpc {
     #[cfg(unix)]
-    fn connect(path: &Path) -> std::io::Result<Self> {
+    fn connect(path: &Path, state: Arc<RwLock<BackendState>>) -> std::io::Result<Self> {
         let writer = std::os::unix::net::UnixStream::connect(path)?;
         let reader = BufReader::new(writer.try_clone()?);
-        Ok(Self::from_parts(Box::new(writer), reader))
+        Ok(Self::from_parts(writer, reader, state))
     }
 
     #[cfg(windows)]
-    fn connect(path: &Path) -> std::io::Result<Self> {
-        let writer = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?;
-        let reader = BufReader::new(writer.try_clone()?);
-        Ok(Self::from_parts(Box::new(writer), reader))
+    fn connect(path: &Path, state: Arc<RwLock<BackendState>>) -> std::io::Result<Self> {
+        let pipe = win_pipe::Pipe::connect(path)?;
+        let reader = BufReader::new(win_pipe::Reader(pipe.clone()));
+        let writer = win_pipe::Writer(pipe);
+        Ok(Self::from_parts(writer, reader, state))
     }
 
-    fn from_parts(writer: Box<dyn Write + Send>, reader: impl BufRead + Send + 'static) -> Self {
+    fn from_parts(
+        writer: impl Write + Send + 'static,
+        reader: impl BufRead + Send + 'static,
+        state: Arc<RwLock<BackendState>>,
+    ) -> Self {
+        let (queue, pending) = mpsc::sync_channel::<Vec<u8>>(64);
+        let _ = thread::Builder::new()
+            .name("gbonds-mpv-write".to_string())
+            .spawn(move || {
+                let mut writer = writer;
+                for bytes in pending {
+                    if let Err(error) = writer.write_all(&bytes) {
+                        player_log(format!("mpv IPC write failed: {error}"));
+                        break;
+                    }
+                }
+            });
+
         let (sender, lines) = mpsc::channel();
         let _ = thread::Builder::new()
-            .name("gbonds-mpv-ipc".to_string())
+            .name("gbonds-mpv-read".to_string())
             .spawn(move || {
                 for line in reader.lines() {
-                    let Ok(line) = line else { break };
+                    let line = match line {
+                        Ok(line) => line,
+                        Err(error) => {
+                            player_log(format!("mpv IPC read failed: {error}"));
+                            break;
+                        }
+                    };
+                    let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+                        continue;
+                    };
+                    match message.get("event").and_then(Value::as_str) {
+                        Some("property-change") => {
+                            observe_property(&state, &message);
+                            continue;
+                        }
+                        Some("start-file") => {
+                            if let Ok(mut state) = state.write() {
+                                state.error = None;
+                            }
+                        }
+                        Some("end-file") => {
+                            if message.get("reason").and_then(Value::as_str) == Some("error") {
+                                if let Ok(mut state) = state.write() {
+                                    state.state = "error".to_string();
+                                    state.error =
+                                        Some("mpv could not open or decode this file.".to_string());
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if message.get("request_id").is_none() {
+                        continue;
+                    }
                     if sender.send(line).is_err() {
                         break;
                     }
                 }
             });
         Self {
-            writer,
+            writer: queue,
             lines,
             request_id: 0,
         }
     }
 
+    fn send(&mut self, command: Vec<Value>) -> Result<(), PlayerError> {
+        self.write_raw(json!({ "command": command }))
+    }
+
+    #[allow(dead_code)]
     fn request(&mut self, command: Vec<Value>) -> Result<Value, PlayerError> {
         self.request_id += 1;
         let request_id = self.request_id;
@@ -204,11 +522,7 @@ impl MpvIpc {
             "command": command,
             "request_id": request_id,
         });
-        let mut bytes = payload.to_string().into_bytes();
-        bytes.push(b'\n');
-        self.writer
-            .write_all(&bytes)
-            .map_err(|error| PlayerError(format!("Cannot write to mpv: {error}")))?;
+        self.write_raw(payload)?;
 
         let deadline = Instant::now() + IPC_TIMEOUT;
         loop {
@@ -241,50 +555,76 @@ impl MpvIpc {
             return Ok(message.get("data").cloned().unwrap_or(Value::Null));
         }
     }
+
+    fn write_raw(&mut self, payload: Value) -> Result<(), PlayerError> {
+        let mut bytes = payload.to_string().into_bytes();
+        bytes.push(b'\n');
+        match self.writer.try_send(bytes) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(PlayerError("mpv is not responding.".to_string())),
+            Err(TrySendError::Disconnected(_)) => {
+                Err(PlayerError("mpv closed the IPC connection.".to_string()))
+            }
+        }
+    }
+}
+
+/// mpv pushes observed properties as events. Keeping the latest values here
+/// means the UI never has to wait for a chain of get_property requests, which
+/// is what made an unresponsive mpv freeze the whole interface.
+fn observe_property(state: &Arc<RwLock<BackendState>>, message: &Value) {
+    let Some(name) = message.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    let data = message.get("data").unwrap_or(&Value::Null);
+    let Ok(mut state) = state.write() else {
+        return;
+    };
+    match name {
+        "idle-active" => {
+            if data.as_bool().unwrap_or(false) {
+                state.state = "stopped".to_string();
+                state.position = 0.0;
+                state.duration = 0.0;
+            } else if state.state == "stopped" {
+                state.state = "playing".to_string();
+            }
+        }
+        "pause" => {
+            if data.as_bool().unwrap_or(false) {
+                state.state = "paused".to_string();
+            } else if state.state != "stopped" {
+                state.state = "playing".to_string();
+            }
+        }
+        "time-pos" => state.position = data.as_f64().unwrap_or(0.0).max(0.0),
+        "duration" => state.duration = data.as_f64().unwrap_or(0.0).max(0.0),
+        "volume" => {
+            if let Some(volume) = data.as_f64() {
+                state.volume = (volume.round() as i32).clamp(0, 100);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(any(unix, windows))]
 impl MpvBackend {
     fn new(volume: i32, audio_output: Option<String>) -> Self {
+        let volume = volume.clamp(0, 100);
         Self {
-            volume: volume.clamp(0, 100),
+            volume,
             audio_output,
             process: None,
             ipc: None,
             ipc_path: None,
+            observed: Arc::new(RwLock::new(BackendState {
+                state: "stopped".to_string(),
+                volume,
+                ..Default::default()
+            })),
             started: false,
         }
-    }
-
-    fn request(&mut self, command: Vec<Value>) -> Result<Value, PlayerError> {
-        if !self.started {
-            return Err(PlayerError("mpv is not running.".to_string()));
-        }
-        let Some(ipc) = self.ipc.as_mut() else {
-            return Err(PlayerError("mpv IPC is not connected.".to_string()));
-        };
-        ipc.request(command)
-    }
-
-    fn property_bool(&mut self, name: &str, default: bool) -> bool {
-        self.request(vec![json!("get_property"), json!(name)])
-            .ok()
-            .and_then(|value| value.as_bool())
-            .unwrap_or(default)
-    }
-
-    fn property_f64(&mut self, name: &str, default: f64) -> f64 {
-        self.request(vec![json!("get_property"), json!(name)])
-            .ok()
-            .and_then(|value| value.as_f64())
-            .unwrap_or(default)
-    }
-
-    fn property_i64(&mut self, name: &str, default: i64) -> i64 {
-        self.request(vec![json!("get_property"), json!(name)])
-            .ok()
-            .and_then(|value| value.as_i64())
-            .unwrap_or(default)
     }
 
     fn process_alive(&mut self) -> bool {
@@ -292,6 +632,16 @@ impl MpvBackend {
             Some(process) => matches!(process.try_wait(), Ok(None)),
             None => false,
         }
+    }
+
+    fn command(&mut self, command: Vec<Value>) -> Result<(), PlayerError> {
+        if !self.started {
+            return Err(PlayerError("mpv is not running.".to_string()));
+        }
+        let Some(ipc) = self.ipc.as_mut() else {
+            return Err(PlayerError("mpv IPC is not connected.".to_string()));
+        };
+        ipc.send(command)
     }
 }
 
@@ -323,6 +673,25 @@ fn remove_ipc_path(path: &Path) {
 #[cfg(windows)]
 fn remove_ipc_path(_path: &Path) {}
 
+/// `canonicalize` returns verbatim `\\?\` paths on Windows. Some mpv builds
+/// handle those poorly, and the library already stores absolute paths, so
+/// avoid the prefix there. On Unix canonicalization keeps symlinked files
+/// working exactly as before.
+fn playback_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
 #[cfg(any(unix, windows))]
 impl Backend for MpvBackend {
     fn name(&self) -> &str {
@@ -342,6 +711,11 @@ impl Backend for MpvBackend {
 
         let ipc_path = mpv_ipc_path();
         remove_ipc_path(&ipc_path);
+        player_log(format!(
+            "starting mpv={} ipc={}",
+            mpv.display(),
+            ipc_path.display()
+        ));
 
         let mut command = Command::new(mpv);
         command.args([
@@ -365,23 +739,42 @@ impl Backend for MpvBackend {
         let child = command
             .spawn()
             .map_err(|error| PlayerError(format!("Cannot start mpv: {error}")))?;
+        player_log(format!("mpv started (pid {})", child.id()));
         self.process = Some(child);
         self.ipc_path = Some(ipc_path.clone());
+        if let Ok(mut observed) = self.observed.write() {
+            observed.state = "stopped".to_string();
+            observed.position = 0.0;
+            observed.duration = 0.0;
+            observed.volume = self.volume;
+            observed.error = None;
+        }
 
         let deadline = Instant::now() + IPC_START_TIMEOUT;
         while Instant::now() < deadline {
             if let Some(process) = self.process.as_mut() {
                 if let Ok(Some(status)) = process.try_wait() {
+                    player_log(format!("mpv exited during startup: {status}"));
                     self.shutdown();
                     return Err(PlayerError(format!(
                         "mpv exited during startup ({status}). Check your audio setup."
                     )));
                 }
             }
-            match MpvIpc::connect(&ipc_path) {
-                Ok(ipc) => {
+            match MpvIpc::connect(&ipc_path, self.observed.clone()) {
+                Ok(mut ipc) => {
+                    // Push, rather than poll: the UI reads the latest values
+                    // from the shared state and never waits for mpv.
+                    for (id, property) in ["idle-active", "pause", "time-pos", "duration", "volume"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let _ =
+                            ipc.send(vec![json!("observe_property"), json!(id), json!(property)]);
+                    }
                     self.ipc = Some(ipc);
                     self.started = true;
+                    player_log("mpv IPC connected");
                     self.set_volume(self.volume)?;
                     return Ok(());
                 }
@@ -389,6 +782,7 @@ impl Backend for MpvBackend {
             }
         }
         self.shutdown();
+        player_log("mpv IPC connection timed out");
         Err(PlayerError(
             "Could not connect to mpv IPC. Check that mpv starts correctly.".to_string(),
         ))
@@ -396,48 +790,57 @@ impl Backend for MpvBackend {
 
     fn play(&mut self, path: &Path) -> Result<(), PlayerError> {
         self.start()?;
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        self.request(vec![
-            json!("loadfile"),
-            json!(path.to_string_lossy()),
-            json!("replace"),
+        let path = playback_path(path);
+        player_log(format!("loadfile {}", path.display()));
+        let path = path.to_string_lossy().to_string();
+        self.command(vec![json!("loadfile"), json!(path), json!("replace")])?;
+        self.command(vec![json!("set_property"), json!("pause"), json!(false)])?;
+        self.command(vec![json!("set_property"), json!("mute"), json!(false)])?;
+        self.command(vec![
+            json!("set_property"),
+            json!("volume"),
+            json!(self.volume),
         ])?;
-        self.request(vec![json!("set_property"), json!("pause"), json!(false)])?;
-        self.request(vec![json!("set_property"), json!("mute"), json!(false)])?;
-        self.set_volume(self.volume)?;
+        if let Ok(mut observed) = self.observed.write() {
+            observed.state = "playing".to_string();
+            observed.position = 0.0;
+            observed.duration = 0.0;
+            observed.error = None;
+        }
         Ok(())
     }
 
     fn pause(&mut self) -> Result<(), PlayerError> {
-        self.request(vec![json!("set_property"), json!("pause"), json!(true)])?;
-        Ok(())
+        player_log("pause");
+        self.command(vec![json!("set_property"), json!("pause"), json!(true)])
     }
 
     fn resume(&mut self) -> Result<(), PlayerError> {
-        self.request(vec![json!("set_property"), json!("pause"), json!(false)])?;
-        Ok(())
+        player_log("resume");
+        self.command(vec![json!("set_property"), json!("pause"), json!(false)])
     }
 
     fn stop(&mut self) -> Result<(), PlayerError> {
         if self.started {
-            let _ = self.request(vec![json!("stop")]);
+            player_log("stop");
+            let _ = self.command(vec![json!("stop")]);
         }
         Ok(())
     }
 
     fn seek(&mut self, position: f64) -> Result<(), PlayerError> {
-        self.request(vec![
+        player_log(format!("seek {position:.1}"));
+        self.command(vec![
             json!("seek"),
             json!(position.max(0.0)),
             json!("absolute"),
-        ])?;
-        Ok(())
+        ])
     }
 
     fn set_volume(&mut self, volume: i32) -> Result<(), PlayerError> {
         self.volume = volume.clamp(0, 100);
         if self.started {
-            let _ = self.request(vec![
+            let _ = self.command(vec![
                 json!("set_property"),
                 json!("volume"),
                 json!(self.volume),
@@ -456,6 +859,7 @@ impl Backend for MpvBackend {
         }
         if !self.process_alive() {
             self.started = false;
+            player_log("mpv exited");
             return Ok(BackendState {
                 state: "error".to_string(),
                 volume: self.volume,
@@ -463,30 +867,20 @@ impl Backend for MpvBackend {
                 ..Default::default()
             });
         }
-        let idle = self.property_bool("idle-active", true);
-        let paused = self.property_bool("pause", false);
-        let position = self.property_f64("time-pos", 0.0);
-        let duration = self.property_f64("duration", 0.0);
-        let volume = self.property_i64("volume", self.volume as i64) as i32;
-        let state = if idle {
-            "stopped"
-        } else if paused {
-            "paused"
-        } else {
-            "playing"
-        };
-        Ok(BackendState {
-            state: state.to_string(),
-            position: position.max(0.0),
-            duration: duration.max(0.0),
-            volume: volume.clamp(0, 100),
-            error: None,
-        })
+        let mut snapshot = self
+            .observed
+            .read()
+            .map(|state| state.clone())
+            .unwrap_or_default();
+        if snapshot.volume == 0 {
+            snapshot.volume = self.volume;
+        }
+        Ok(snapshot)
     }
 
     fn shutdown(&mut self) {
         if self.started {
-            let _ = self.request(vec![json!("quit")]);
+            let _ = self.command(vec![json!("quit")]);
         }
         self.ipc = None;
         self.started = false;
@@ -907,8 +1301,7 @@ impl Player {
         if !self.started {
             return self.play_current();
         }
-        let state = self.backend.snapshot()?;
-        match state.state.as_str() {
+        match self.state.as_str() {
             "playing" => {
                 self.backend.pause()?;
                 self.state = "paused".to_string();
@@ -916,13 +1309,6 @@ impl Player {
             "paused" => {
                 self.backend.resume()?;
                 self.state = "playing".to_string();
-            }
-            "error" => {
-                return Err(PlayerError(
-                    state
-                        .error
-                        .unwrap_or_else(|| "Playback backend error.".to_string()),
-                ))
             }
             _ => self.play_current()?,
         }
@@ -1052,6 +1438,9 @@ impl Player {
         if state.duration > 0.0 {
             self.duration = state.duration;
         }
+        if state.state != self.state {
+            player_log(format!("playback {} -> {}", self.state, state.state));
+        }
         self.state = state.state;
         if let Some(error) = state.error {
             self.last_error = Some(error);
@@ -1139,6 +1528,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn property_events_update_backend_state() {
+        let state = Arc::new(RwLock::new(BackendState::default()));
+        observe_property(
+            &state,
+            &json!({"event": "property-change", "name": "time-pos", "data": 12.5}),
+        );
+        observe_property(
+            &state,
+            &json!({"event": "property-change", "name": "duration", "data": 200}),
+        );
+        observe_property(
+            &state,
+            &json!({"event": "property-change", "name": "pause", "data": true}),
+        );
+        let state = state.read().expect("state lock");
+        assert_eq!(state.position, 12.5);
+        assert_eq!(state.duration, 200.0);
+        assert_eq!(state.state, "paused");
+    }
+
+    #[test]
     fn ipc_round_trip() {
         let path = env::temp_dir().join(format!("gbonds-ipc-test-{}.sock", std::process::id()));
         let _ = fs::remove_file(&path);
@@ -1161,7 +1571,8 @@ mod tests {
                 .expect("write reply");
         });
 
-        let mut ipc = MpvIpc::connect(&path).expect("connect to test socket");
+        let state = Arc::new(RwLock::new(BackendState::default()));
+        let mut ipc = MpvIpc::connect(&path, state).expect("connect to test socket");
         let value = ipc.request(vec![json!("ping")]).expect("request");
         assert_eq!(value, json!(42));
         server.join().expect("server thread");
