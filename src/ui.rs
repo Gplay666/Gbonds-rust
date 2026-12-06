@@ -17,11 +17,13 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use crate::app::{
-    file_size_label, folder_track_count, track_path_label, App, Focus, Overlay, PlaylistPane,
-    PromptKind, StatusKind, TableHitbox, View,
+    file_size_label, folder_track_count, track_path_label, App, Focus, JumpEntry, JumpOverlay,
+    Overlay, PlaylistPane, PromptKind, SettingsRow, StatusKind, TableHitbox, TrackAction,
+    TrackMenuOverlay, View,
 };
 use crate::model::{Analysis, Library, Track};
 use crate::paths::{display_folder, format_time};
+use crate::spectrum::BANDS;
 use crate::theme::Theme;
 use crate::util::truncate_chars;
 
@@ -543,7 +545,7 @@ fn draw_queue(frame: &mut Frame, app: &mut App, library: &Library, area: Rect) {
             &theme,
             title,
             "The queue is empty",
-            "Press e on a track, or R for a radio queue",
+            "Press qa on a track, or R for a radio queue",
         );
         return;
     }
@@ -578,7 +580,7 @@ fn draw_playlists(frame: &mut Frame, app: &mut App, library: &Library, area: Rec
             &theme,
             " Playlists ",
             "No playlists yet",
-            "Press a to create one, or A to add the whole current list",
+            "Press an to create one, or aA to add the current list",
         );
         return;
     }
@@ -617,7 +619,7 @@ fn draw_playlist_list(frame: &mut Frame, app: &App, area: Rect) {
         theme.selection_inactive
     };
     let block = panel(&theme, format!(" Playlists · {} ", names.len())).title_bottom(Line::from(
-        Span::styled(" a new · r rename · d delete ", theme.muted()),
+        Span::styled(" an new · r rename · d delete ", theme.muted()),
     ));
     let list = List::new(items).block(block).highlight_style(style);
     let mut state = ListState::default().with_selected(Some(index));
@@ -638,7 +640,7 @@ fn draw_playlist_tracks(frame: &mut Frame, app: &mut App, library: &Library, are
             &theme,
             title,
             "This playlist is empty",
-            "Select tracks in the library and press a to add them",
+            "Select tracks in the library and press aa to add them",
         );
         return;
     }
@@ -934,111 +936,78 @@ fn rank_cell(theme: &Theme, index: usize, is_current: bool) -> Line<'static> {
 // Details pane
 // ---------------------------------------------------------------------------
 
-fn draw_context(frame: &mut Frame, app: &App, library: &Library, area: Rect) {
+fn draw_context(frame: &mut Frame, app: &mut App, library: &Library, area: Rect) {
     let theme = app.theme;
-    let mut lines: Vec<Line> = Vec::new();
-
     let selected = app.context.selected_id.as_deref();
-    let playing = app.current_track_id();
-    let target = selected
+    let playing = app.active_track_id();
+    let target = playing
+        .as_deref()
         .and_then(|id| library.find(id))
-        .or_else(|| playing.as_deref().and_then(|id| library.find(id)));
+        .or_else(|| selected.and_then(|id| library.find(id)));
+
+    let footer = format!(" {} · v/V ", app.cover.status_label());
+    let block =
+        panel(&theme, " Details ").title_bottom(Line::from(Span::styled(footer, theme.muted())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
     if let Some(track) = target {
-        let heading = if playing.as_deref() == Some(track.id.as_str()) {
-            "NOW PLAYING"
+        let playing = playing.as_deref() == Some(track.id.as_str());
+        let lines = track_detail_lines(&theme, track, playing);
+        let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+        let detail_rows = paragraph.line_count(inner.width.max(1)) as u16;
+        let eq_height = if inner.width >= 16 {
+            if inner.height >= detail_rows.saturating_add(5) {
+                4
+            } else if inner.height >= detail_rows.saturating_add(3) {
+                3
+            } else {
+                0
+            }
         } else {
-            "SELECTED"
+            0
         };
-        lines.push(Line::from(Span::styled(heading, theme.muted())));
-        lines.push(Line::from(Span::styled(
-            track.title.clone(),
-            Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
-        )));
-        if !track.artist.is_empty() {
-            lines.push(Line::from(Span::styled(
-                track.artist.clone(),
-                Style::new().fg(theme.accent),
-            )));
-        }
-        lines.push(Line::from(""));
-        let (filled, empty) = stars(track.rating);
-        lines.push(Line::from(vec![
-            Span::styled(filled, Style::new().fg(theme.warn)),
-            Span::styled(empty, Style::new().fg(theme.dim)),
-            Span::styled(
-                format!("  {}", track.display_genre()),
-                Style::new().fg(theme.dim),
-            ),
-        ]));
-        lines.push(small_label(
-            &theme,
-            "Duration",
-            format_time(track.duration_seconds()),
-        ));
-        let bpm = track.bpm();
-        if bpm > 0.0 {
-            lines.push(small_label(&theme, "Tempo", format!("{} BPM", number(bpm))));
-        }
-        let key = track.key();
-        let scale = track.scale();
-        if !key.is_empty() {
-            lines.push(small_label(
-                &theme,
-                "Key",
-                if scale.is_empty() {
-                    key.to_string()
-                } else {
-                    format!("{key} {scale}")
-                },
-            ));
-        }
-        if let Some(album) = track.album.as_deref().filter(|album| !album.is_empty()) {
-            let album = match track.year {
-                Some(year) => format!("{album} ({year})"),
-                None => album.to_string(),
-            };
-            lines.push(small_label(&theme, "Album", album));
-        }
-        let mood = track.mood();
-        if !mood.is_empty() {
-            lines.push(small_label(&theme, "Mood", mood));
-        }
-        let energy = track.analysis_f64("energy");
-        let dance = track.analysis_f64("danceability");
-        let valence = track.analysis_f64("valence");
-        if energy > 0.0 || dance > 0.0 || valence > 0.0 {
-            lines.push(Line::from(""));
-            lines.push(meter_line(&theme, "Energy", energy));
-            lines.push(meter_line(&theme, "Dance", dance));
-            lines.push(meter_line(&theme, "Valence", valence));
-        }
-        lines.push(Line::from(""));
-        let path = display_folder(&track_path_label(track));
-        lines.push(Line::from(Span::styled(
-            truncate_chars(&path, 120),
-            Style::new().fg(theme.dim),
-        )));
-
-        if !app.context.recs.is_empty() {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "SIMILAR",
-                Style::new().fg(theme.dim).add_modifier(Modifier::BOLD),
-            )));
-            for (index, id) in app.context.recs.iter().take(6).enumerate() {
-                if let Some(track) = library.find(id) {
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("{} ", index + 1), theme.muted()),
-                        Span::raw(truncate_chars(
-                            &format!("{} — {}", track.artist, track.title),
-                            28,
-                        )),
-                    ]));
-                }
+        let content_bottom = inner.bottom().saturating_sub(eq_height);
+        let content_height = content_bottom.saturating_sub(inner.y);
+        let mut details_y = inner.y;
+        if inner.height >= 16 && inner.width >= 12 && detail_rows < content_height {
+            // Keep every metadata row visible: the art yields space instead
+            // of clipping the meters on short windows.
+            let max_height = content_height
+                .saturating_sub(detail_rows.saturating_add(1))
+                .min(14);
+            if max_height >= 5 {
+                let cover_height = max_height.min(inner.width / 2);
+                let cover_width = (cover_height * 2).min(inner.width);
+                let cover_area = Rect::new(
+                    inner.x + (inner.width - cover_width) / 2,
+                    inner.y,
+                    cover_width,
+                    cover_height,
+                );
+                app.cover.render(frame, cover_area, &theme);
+                details_y = cover_area.bottom().saturating_add(1);
             }
         }
+        let details_area = Rect::new(
+            inner.x,
+            details_y,
+            inner.width,
+            content_bottom.saturating_sub(details_y),
+        );
+        frame.render_widget(paragraph, details_area);
+        if eq_height > 0 {
+            let gap = eq_height.saturating_sub(3);
+            let equalizer_area = Rect::new(
+                inner.x,
+                content_bottom.saturating_add(gap),
+                inner.width,
+                eq_height.saturating_sub(gap),
+            );
+            draw_equalizer(frame, &theme, app.spectrum.bands(), equalizer_area);
+        }
     } else {
+        let mut lines: Vec<Line> = Vec::new();
         lines.push(Line::from(Span::styled(
             "LIBRARY",
             Style::new().fg(theme.dim).add_modifier(Modifier::BOLD),
@@ -1101,15 +1070,82 @@ fn draw_context(frame: &mut Frame, app: &App, library: &Library, area: Rect) {
             "Press ? for the full key map",
             theme.muted(),
         )));
+        frame.render_widget(
+            Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+            inner,
+        );
     }
+}
 
-    let block = panel(&theme, " Details ");
-    frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+fn track_detail_lines(theme: &Theme, track: &Track, playing: bool) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        if playing { "NOW PLAYING" } else { "SELECTED" },
+        theme.muted(),
+    )));
+    lines.push(Line::from(Span::styled(
+        track.title.clone(),
+        Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+    )));
+    if !track.artist.is_empty() {
+        lines.push(Line::from(Span::styled(
+            track.artist.clone(),
+            Style::new().fg(theme.accent),
+        )));
+    }
+    lines.push(Line::from(""));
+    let (filled, empty) = stars(track.rating);
+    lines.push(Line::from(vec![
+        Span::styled(filled, Style::new().fg(theme.warn)),
+        Span::styled(empty, Style::new().fg(theme.dim)),
+        Span::styled(
+            format!("  {}", track.display_genre()),
+            Style::new().fg(theme.dim),
+        ),
+    ]));
+    lines.push(small_label(
+        theme,
+        "Duration",
+        format_time(track.duration_seconds()),
+    ));
+    let bpm = track.bpm();
+    if bpm > 0.0 {
+        lines.push(small_label(theme, "Tempo", format!("{} BPM", number(bpm))));
+    }
+    let key = track.key();
+    let scale = track.scale();
+    if !key.is_empty() {
+        lines.push(small_label(
+            theme,
+            "Key",
+            if scale.is_empty() {
+                key.to_string()
+            } else {
+                format!("{key} {scale}")
+            },
+        ));
+    }
+    if let Some(album) = track.album.as_deref().filter(|album| !album.is_empty()) {
+        let album = match track.year {
+            Some(year) => format!("{album} ({year})"),
+            None => album.to_string(),
+        };
+        lines.push(small_label(theme, "Album", album));
+    }
+    let mood = track.mood();
+    if !mood.is_empty() {
+        lines.push(small_label(theme, "Mood", mood));
+    }
+    let energy = track.analysis_f64("energy");
+    let dance = track.analysis_f64("danceability");
+    let valence = track.analysis_f64("valence");
+    if energy > 0.0 || dance > 0.0 || valence > 0.0 {
+        lines.push(Line::from(""));
+        lines.push(meter_line(theme, "Energy", energy));
+        lines.push(meter_line(theme, "Dance", dance));
+        lines.push(meter_line(theme, "Valence", valence));
+    }
+    lines
 }
 
 fn meter_line(theme: &Theme, label: &str, value: f64) -> Line<'static> {
@@ -1122,6 +1158,71 @@ fn meter_line(theme: &Theme, label: &str, value: f64) -> Line<'static> {
         Span::styled("░".repeat(width - filled), Style::new().fg(theme.dim)),
         Span::styled(format!(" {:>3.0}%", value * 100.0), theme.muted()),
     ])
+}
+
+const EQ_BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+fn draw_equalizer(frame: &mut Frame, theme: &Theme, bands: &[f32; BANDS], area: Rect) {
+    let width = area.width as usize;
+    let rows = area.height as usize;
+    if width == 0 || rows == 0 {
+        return;
+    }
+    let (bar_width, gap) = if width >= BANDS * 3 {
+        (2, 1)
+    } else if width >= BANDS * 2 {
+        (1, 1)
+    } else {
+        (1, 0)
+    };
+    let stride = bar_width + gap;
+    let count = (width / stride).clamp(1, BANDS);
+    let used = count * stride - gap;
+    let start_x = area.x + ((width - used) / 2) as u16;
+    let buffer = frame.buffer_mut();
+
+    // Every band keeps a quiet baseline so the equalizer still reads as an
+    // equalizer at silence instead of disappearing or freezing.
+    for index in 0..count {
+        let x = start_x + (index * stride) as u16;
+        for offset in 0..bar_width {
+            if let Some(cell) = buffer.cell_mut((x + offset as u16, area.y + rows as u16 - 1)) {
+                cell.set_char(EQ_BLOCKS[1]);
+                cell.set_fg(theme.dim);
+            }
+        }
+    }
+
+    for index in 0..count {
+        let range = index * BANDS / count..(index + 1) * BANDS / count;
+        let level = bands[range].iter().copied().fold(0.0_f32, f32::max);
+        let total_eighths = (level * (rows * 8) as f32).round() as usize;
+        if total_eighths == 0 {
+            continue;
+        }
+        let tip_row = rows - 1 - (total_eighths.saturating_sub(1) / 8).min(rows * 8 - 1);
+        let x = start_x + (index * stride) as u16;
+
+        for row in 0..rows {
+            let from_bottom = rows - 1 - row;
+            let row_eighths = total_eighths.saturating_sub(from_bottom * 8).min(8);
+            if row_eighths == 0 {
+                continue;
+            }
+            let color = if row == tip_row {
+                theme.accent_bright
+            } else {
+                theme.accent
+            };
+            let glyph = EQ_BLOCKS[row_eighths];
+            for offset in 0..bar_width {
+                if let Some(cell) = buffer.cell_mut((x + offset as u16, area.y + row as u16)) {
+                    cell.set_char(glyph);
+                    cell.set_fg(color);
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,7 +1297,7 @@ fn draw_player(frame: &mut Frame, app: &App, area: Rect) {
         .player
         .current_track()
         .map(|track| track.title_artist())
-        .unwrap_or_else(|| "Nothing playing — select a track and press Enter".to_string());
+        .unwrap_or_else(|| "Nothing playing · select a track and press p".to_string());
     let time = Span::styled(
         format!(
             "{}  ·  vol {}%",
@@ -1303,12 +1404,14 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(line), chunks[0]);
 
     let wide = area.width >= 104;
-    let hint = if wide {
-        " j/k move · Enter play · space pause · r similar · R radio · a playlist · o folder · / search · : cmd · ? help · q quit"
+    let hint = if let Some(prefix) = app.prefix_hint() {
+        prefix.to_string()
+    } else if wide {
+        " j/k move · p play · c pause · Enter actions · space leader · / search · : cmd · ? help"
+            .to_string()
     } else {
-        " j/k move · Enter play · space pause · / search · : command · ? help · q quit"
-    }
-    .to_string();
+        " j/k · p play · c pause · Enter actions · space leader · / search · ? help".to_string()
+    };
     let right = format!(
         "{} · v{} ",
         app.theme_mode.label(),
@@ -1420,6 +1523,9 @@ fn draw_overlay(frame: &mut Frame, app: &App, area: Rect) {
             let rect = list_popup(area, 70, app.folders.folders.len(), 52);
             draw_folders_overlay(frame, rect, app, state.selected);
         }
+        Some(Overlay::Settings(state)) => {
+            draw_settings_overlay(frame, area, app, state.selected);
+        }
         Some(Overlay::Info(state)) => {
             let rect = popup(area, 86, 86);
             if let Some(track) = app
@@ -1464,8 +1570,30 @@ fn draw_overlay(frame: &mut Frame, app: &App, area: Rect) {
             );
         }
         Some(Overlay::PlaylistPicker(state)) => {
-            let rect = list_popup(area, 58, app.playlists.names().len(), 62);
+            let rect = list_popup(area, 58, app.playlists.names().len() + 1, 62);
             draw_picker(frame, rect, app, state.selected, state.ids.len());
+        }
+        Some(Overlay::Leader) => {
+            let rect = popup(area, 86, 90);
+            let lines = leader_lines(&theme);
+            draw_scroll(
+                frame,
+                rect,
+                &theme,
+                " Leader ".to_string(),
+                lines,
+                0,
+                " press a key to run it · Esc close ",
+            );
+        }
+        Some(Overlay::Track(state)) => {
+            let rect = list_popup(area, 64, state.actions.len(), 70);
+            draw_track_menu(frame, rect, app, state);
+        }
+        Some(Overlay::Jump(state)) => {
+            let count = app.jump_matches(&state.query).len();
+            let rect = list_popup(area, 62, count + 1, 74);
+            draw_jump_picker(frame, rect, app, state);
         }
         Some(Overlay::Confirm(state)) => {
             let rect = fixed_popup(area, 66, 9);
@@ -1580,11 +1708,195 @@ fn draw_folders_overlay(frame: &mut Frame, area: Rect, app: &App, selected: usiz
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+fn draw_settings_overlay(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
+    let theme = app.theme;
+    let width = area.width.saturating_sub(4).clamp(1, 82);
+    let height = area.height.saturating_sub(4).clamp(1, 30);
+    if width < 18 || height < 5 {
+        return;
+    }
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, rect);
+
+    let rows = app.settings_rows();
+    let selected = selected.min(rows.len().saturating_sub(1));
+    let library = match app.library.read() {
+        Ok(library) => library,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut row_lines: Vec<usize> = Vec::with_capacity(rows.len());
+    let mut library_header = false;
+
+    for row in &rows {
+        if matches!(
+            row,
+            SettingsRow::Watch
+                | SettingsRow::Folder(_)
+                | SettingsRow::AddFolder
+                | SettingsRow::Rescan
+        ) && !library_header
+        {
+            lines.push(Line::from(""));
+            lines.push(settings_header(&theme, "LIBRARY"));
+            library_header = true;
+        }
+        if matches!(row, SettingsRow::Theme) {
+            lines.push(settings_header(&theme, "APPEARANCE"));
+        }
+
+        let index = row_lines.len();
+        let is_selected = index == selected;
+        let line = match *row {
+            SettingsRow::Theme => {
+                let mode = app.theme_mode;
+                let value = if mode == crate::theme::ThemeMode::Auto {
+                    format!("auto ({})", theme.resolved)
+                } else {
+                    mode.label().to_string()
+                };
+                settings_line(&theme, "Theme", value, is_selected)
+            }
+            SettingsRow::FrameRate => settings_line(
+                &theme,
+                "Frame rate",
+                format!("{} fps", app.fps),
+                is_selected,
+            ),
+            SettingsRow::CoverMotion => settings_line(
+                &theme,
+                "Cover motion",
+                app.cover.animation.label().to_string(),
+                is_selected,
+            ),
+            SettingsRow::CoverArt => settings_line(
+                &theme,
+                "Cover art",
+                app.cover.render_label().to_string(),
+                is_selected,
+            ),
+            SettingsRow::Watch => settings_line(
+                &theme,
+                "Watch folders",
+                if app.folders.watch_enabled {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                },
+                is_selected,
+            ),
+            SettingsRow::Folder(folder_index) => {
+                let Some(folder) = app.folders.folders.get(folder_index) else {
+                    continue;
+                };
+                let exists = Path::new(folder).is_dir();
+                let count = folder_track_count(&library, folder);
+                settings_folder_line(&theme, folder, count, exists, is_selected)
+            }
+            SettingsRow::AddFolder => {
+                settings_line(&theme, "Add music folder", "a".to_string(), is_selected)
+            }
+            SettingsRow::Rescan => {
+                settings_line(&theme, "Rescan all folders", "r".to_string(), is_selected)
+            }
+        };
+        row_lines.push(lines.len());
+        lines.push(line);
+    }
+
+    lines.push(Line::from(""));
+    lines.push(settings_header(&theme, "DATA"));
+    let data_dir = app.paths.data_dir.to_string_lossy();
+    let data = truncate_chars(&display_folder(&data_dir), 60);
+    lines.push(Line::from(Span::styled(data, theme.muted())));
+    if let Some(error) = app.prefs.error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            truncate_chars(error, 60),
+            theme.error(),
+        )));
+    }
+
+    let footer = if width < 66 {
+        " j/k · h/l · Enter · a add · d del · r scan · Esc "
+    } else {
+        " j/k move · h/l change · Enter run · a add · d del · r scan · Esc close "
+    };
+    let block = panel(&theme, " Settings ")
+        .title_bottom(Line::from(Span::styled(footer, theme.muted())))
+        .padding(ratatui::widgets::Padding::new(1, 1, 0, 0));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let visible = inner.height as usize;
+    let selected_line = row_lines.get(selected).copied().unwrap_or(0);
+    let offset = selected_line
+        .saturating_sub(visible.saturating_sub(1))
+        .min(lines.len().saturating_sub(visible));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).scroll((offset as u16, 0)),
+        inner,
+    );
+}
+
+fn settings_header<'a>(theme: &Theme, title: &str) -> Line<'a> {
+    Line::from(Span::styled(
+        title.to_string(),
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn settings_line<'a>(theme: &Theme, label: &str, value: String, selected: bool) -> Line<'a> {
+    let (label_style, value_style) = if selected {
+        (theme.selection, theme.selection)
+    } else {
+        (theme.muted(), Style::new().fg(theme.accent))
+    };
+    Line::from(vec![
+        Span::styled(format!("{label:<22}"), label_style),
+        Span::styled(value, value_style),
+    ])
+}
+
+fn settings_folder_line<'a>(
+    theme: &Theme,
+    folder: &str,
+    count: usize,
+    exists: bool,
+    selected: bool,
+) -> Line<'a> {
+    let marker = if exists { "●" } else { "○" };
+    let marker_style = if selected {
+        theme.selection
+    } else if exists {
+        Style::new().fg(theme.good)
+    } else {
+        Style::new().fg(theme.error)
+    };
+    let text_style = if selected {
+        theme.selection
+    } else {
+        theme.muted()
+    };
+    Line::from(vec![
+        Span::styled(format!("{marker} "), marker_style),
+        Span::styled(
+            format!("{:<34}", truncate_chars(&display_folder(folder), 34)),
+            text_style,
+        ),
+        Span::styled(format!(" {count} tracks"), text_style),
+    ])
+}
+
 fn draw_picker(frame: &mut Frame, area: Rect, app: &App, selected: usize, count: usize) {
     let theme = app.theme;
     frame.render_widget(Clear, area);
     let names = app.playlists.names();
-    let items: Vec<ListItem> = names
+    let mut items: Vec<ListItem> = names
         .iter()
         .map(|name| {
             ListItem::new(Line::from(vec![
@@ -1593,10 +1905,14 @@ fn draw_picker(frame: &mut Frame, area: Rect, app: &App, selected: usize, count:
             ]))
         })
         .collect();
+    items.push(ListItem::new(Line::from(Span::styled(
+        "+ create new",
+        Style::new().fg(theme.good),
+    ))));
     let title = format!(" Add {count} track(s) to… ");
     let block = panel(&theme, title)
         .title_bottom(Line::from(Span::styled(
-            " Enter add · a new playlist · Esc cancel ",
+            " j/k move · Enter choose · Esc cancel ",
             theme.muted(),
         )))
         .padding(ratatui::widgets::Padding::new(1, 1, 0, 0));
@@ -1606,6 +1922,152 @@ fn draw_picker(frame: &mut Frame, area: Rect, app: &App, selected: usize, count:
         .highlight_style(theme.selection);
     let mut state = ListState::default().with_selected(Some(selected));
     frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn menu_row(
+    theme: &Theme,
+    left_key: &str,
+    left_text: &str,
+    right_key: &str,
+    right_text: &str,
+) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("  {left_key:<6}"), theme.strong()),
+        Span::styled(format!("{left_text:<19}"), theme.muted()),
+        Span::styled(format!("{right_key:<6}"), theme.strong()),
+        Span::styled(right_text.to_string(), theme.muted()),
+    ])
+}
+
+fn leader_lines(theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Space is <leader>. <leader>q is exactly q.",
+            theme.strong(),
+        )),
+        Line::from(Span::styled(
+            "Any listed key also works without the leader.",
+            theme.muted(),
+        )),
+        Line::from(""),
+        menu_row(theme, "p", "play selected", "c", "pause / resume"),
+        menu_row(theme, "C", "stop playback", "z", "repeat mode"),
+        menu_row(theme, "x", "shuffle", "f", "now playing"),
+        menu_row(theme, "S", "settings", "t", "theme"),
+        menu_row(theme, "Enter", "track actions", "i", "track info"),
+        menu_row(theme, "q", "queue actions", "a", "playlists"),
+        menu_row(theme, "v", "cover motion", "V", "cover art"),
+        Line::from(Span::styled(
+            "     qa add · qd remove · qc clear · qq open",
+            theme.muted(),
+        )),
+        Line::from(Span::styled(
+            "     aa add · ad remove · an new · aA visible",
+            theme.muted(),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Space  ", theme.strong()),
+            Span::styled("jump to a view or playlist", theme.muted()),
+        ]),
+        Line::from(vec![Span::styled(
+            "/ search   : command   ? help",
+            theme.muted(),
+        )]),
+        Line::from(vec![Span::styled(
+            "j/k move   h/l focus   1-4 views   Esc close",
+            theme.muted(),
+        )]),
+    ];
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Track actions: Enter or right-click a track.",
+        theme.muted(),
+    )));
+    lines
+}
+
+fn draw_track_menu(frame: &mut Frame, area: Rect, app: &App, state: &TrackMenuOverlay) {
+    let theme = app.theme;
+    frame.render_widget(Clear, area);
+    let label = app
+        .library
+        .read()
+        .ok()
+        .and_then(|library| library.find(&state.id).map(Track::title_artist))
+        .unwrap_or_else(|| state.id.clone());
+    let items: Vec<ListItem> = state
+        .actions
+        .iter()
+        .map(|action| {
+            let style = if *action == TrackAction::RemoveFromLibrary {
+                Style::new().fg(theme.error)
+            } else {
+                Style::new().fg(theme.text)
+            };
+            ListItem::new(Line::from(Span::styled(action.label(), style)))
+        })
+        .collect();
+    let block = panel(&theme, format!(" Track · {} ", truncate_chars(&label, 40)))
+        .title_bottom(Line::from(Span::styled(
+            " j/k move · Enter run · Esc close ",
+            theme.muted(),
+        )))
+        .padding(ratatui::widgets::Padding::new(1, 1, 0, 0));
+    let selected = state.selected.min(items.len().saturating_sub(1));
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(theme.selection);
+    let mut list_state = ListState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(list, area, &mut list_state);
+}
+
+fn draw_jump_picker(frame: &mut Frame, area: Rect, app: &App, state: &JumpOverlay) {
+    let theme = app.theme;
+    frame.render_widget(Clear, area);
+    let block = panel(&theme, " Jump to ")
+        .title_bottom(Line::from(Span::styled(
+            " type to filter · ↑/↓ select · Enter jump · Esc close ",
+            theme.muted(),
+        )))
+        .padding(ratatui::widgets::Padding::new(1, 1, 0, 0));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(inner);
+    let query = Line::from(vec![
+        Span::styled(" > ", Style::new().fg(theme.accent)),
+        Span::raw(state.query.clone()),
+        Span::styled(
+            " ",
+            Style::new().fg(theme.text).add_modifier(Modifier::REVERSED),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(query), rows[0]);
+
+    let matches: Vec<JumpEntry> = app.jump_matches(&state.query);
+    if matches.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "No matching destinations",
+                theme.muted(),
+            ))),
+            rows[1],
+        );
+        return;
+    }
+    let items: Vec<ListItem> = matches
+        .iter()
+        .map(|entry| {
+            ListItem::new(Line::from(vec![
+                Span::raw(entry.label.clone()),
+                Span::styled(format!("  {}", entry.detail), theme.muted()),
+            ]))
+        })
+        .collect();
+    let selected = state.selected.min(items.len().saturating_sub(1));
+    let list = List::new(items).highlight_style(theme.selection);
+    let mut list_state = ListState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(list, rows[1], &mut list_state);
 }
 
 // ---------------------------------------------------------------------------
@@ -1633,13 +2095,19 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
     }
 
     lines.push(Line::from(Span::styled(
-        "gbonds — terminal music player",
+        "gbonds - terminal music player",
         Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(Span::styled(
         "Local library, local recommendations, mpv playback.",
         theme.muted(),
     )));
+
+    section!("LEADER");
+    key!("Space", "open the leader menu");
+    key!("Space Space", "jump to a view or playlist");
+    key!("Space q", "same as pressing q");
+    key!("Space ?", "open this help");
 
     section!("NAVIGATION");
     key!("j / k, ↓ / ↑", "move down / up");
@@ -1648,43 +2116,61 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
     key!("h / l", "focus sidebar / content");
     key!("Tab / Shift-Tab", "next / previous view");
     key!("1 2 3 4", "Library, For You, Queue, Playlists");
-    key!("Enter", "play selection / open playlist");
+    key!("Enter", "track actions; opens a playlist");
     key!("Esc", "clear search, return focus");
     key!("f", "jump to the playing track");
 
     section!("PLAYBACK");
-    key!("Space", "play or pause");
+    key!("p", "play the selected track");
+    key!("c", "pause / resume");
+    key!("C", "stop playback");
+    key!("z", "cycle repeat mode");
+    key!("x", "toggle shuffle");
     key!("> / <", "next / previous track");
     key!("] / [", "seek +5 / -5 seconds");
     key!("+ / -", "volume up / down");
     key!("M", "mute toggle");
-    key!("s / S", "shuffle / repeat mode");
-    key!("e / E", "queue track / queue visible list");
-    key!("C", "clear the queue");
-    key!(", / .", "seek -1 / +1 second");
+
+    section!("COVER ART");
+    key!("v", "motion: static / spin / disc");
+    key!("V", "art: ascii / pixel / hd");
+    key!("pane", "cover shows at 120 columns and wider");
+    key!("equalizer", "live playback spectrum in Details");
+
+    section!("TRACK ACTIONS");
+    key!("Enter", "open actions for the selected track");
+    key!("right-click", "open actions for the clicked track");
+    key!("popup", "play now / next, queue, playlist, info, remove");
+
+    section!("QUEUE");
+    key!("qa", "add the selection to the queue");
+    key!("qd", "remove the selection in Queue");
+    key!("qc", "clear the queue");
+    key!("qq", "open the Queue view");
+    key!("qA", "queue the visible list");
+    key!("J / K", "move an item down / up");
+
+    section!("PLAYLISTS");
+    key!("aa", "add the selection to a playlist");
+    key!("ad", "remove from the current playlist");
+    key!("an", "create an empty playlist");
+    key!("aA", "add the visible list to a playlist");
+    key!("r in Playlists", "rename the playlist");
+    key!("d in Playlists", "delete the playlist");
+    key!("p in Playlists", "play the playlist");
+    key!("Enter on a playlist", "open its track list");
 
     section!("LIBRARY AND RECOMMENDATIONS");
     key!("/", "search; n / N next / previous match");
     key!("F", "cycle sort order");
     key!("r", "similar tracks for the selection");
     key!("R", "start radio from the selection");
-    key!("x", "remove from queue or playlist");
     key!("D", "remove track from the cache");
-    key!("J / K", "move item down / up in queue or playlist");
     key!("i / I", "track details / analysis log");
-
-    section!("PLAYLISTS");
-    key!("a", "add selection to a playlist");
-    key!("A", "add the visible list to a playlist");
-    key!("a in Playlists", "create a playlist");
-    key!("r in Playlists", "rename the playlist");
-    key!("d in Playlists", "delete the playlist");
-    key!("Enter", "play the playlist / selected track");
+    key!("o / O", "add / manage music folders");
+    key!("w", "toggle folder watching");
 
     section!("FOLDERS AND ANALYSIS");
-    key!("o", "add a music folder");
-    key!("O", "manage folders");
-    key!("w", "toggle folder watching");
     key!(":scan", "import new or changed files");
     key!(":analyze", "analyze tracks missing audio features");
     key!(":analyze!", "re-analyze every track (slow)");
@@ -1693,13 +2179,23 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
     key!("wheel", "scroll the list viewport");
     key!("click", "select a track");
     key!("double-click", "play a track");
+    key!("right-click", "track actions");
+
+    section!("SETTINGS");
+    key!("S, :s, :settings", "open the settings menu");
+    key!("h / l", "change the selected setting");
+    key!("Enter", "run the selected setting");
+    key!("a / d", "add / remove a music folder");
+    key!("5 10 20 30 60", "animation frame rate");
+    key!(":fps [MODE]", "show or set the frame rate");
+    key!("t", "cycle theme: auto / dark / light");
 
     section!("APPLICATION");
     key!(":", "command line");
-    key!("t", "cycle theme: auto / dark / light");
     key!(":w", "save library, playlists and folders");
     key!(":reload", "reload shared data from disk");
-    key!("q or ZZ", "quit");
+    key!(":q", "quit gbonds (the only in-app exit)");
+    key!("close window", "quit from the terminal");
     key!("?", "close this help");
 
     lines.push(Line::from(""));

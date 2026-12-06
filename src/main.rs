@@ -1,12 +1,15 @@
 mod analysis;
 mod app;
+mod cover;
 mod graph;
 mod metadata;
 mod model;
 mod paths;
+mod platform;
 mod player;
 mod rng;
 mod similarity;
+mod spectrum;
 mod store;
 mod theme;
 mod ui;
@@ -17,7 +20,7 @@ mod worker;
 use std::env;
 use std::io::{self, stdout};
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -48,10 +51,11 @@ struct Cli {
     action: Action,
     data_dir: Option<PathBuf>,
     library: Option<PathBuf>,
-    theme: ThemeMode,
+    theme: Option<ThemeMode>,
 }
 
 fn main() -> ExitCode {
+    platform::prepend_exe_dir_to_path();
     let cli = match parse_args(env::args().skip(1).collect()) {
         Ok(cli) => cli,
         Err(error) => {
@@ -95,7 +99,7 @@ fn main() -> ExitCode {
 fn parse_args(args: Vec<String>) -> Result<Cli, String> {
     let mut data_dir = None;
     let mut library = None;
-    let mut theme = ThemeMode::from_env();
+    let mut theme = None;
     let mut action: Option<Action> = None;
     let mut index = 0;
 
@@ -129,9 +133,9 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
                 let value = args
                     .get(index)
                     .ok_or_else(|| "--theme needs auto, dark or light".to_string())?;
-                theme = ThemeMode::parse(value).ok_or_else(|| {
+                theme = Some(ThemeMode::parse(value).ok_or_else(|| {
                     format!("unknown theme “{value}” (expected auto, dark or light)")
-                })?;
+                })?);
             }
             "--status" => set_action(&mut action, Action::Status)?,
             "--scan" => set_action(
@@ -198,7 +202,7 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
 
 fn print_help() {
     println!(
-        "{APP_NAME} {APP_VERSION} — a terminal music player with local recommendations\n\
+        "{APP_NAME} {APP_VERSION} - a terminal music player with local recommendations\n\
 \n\
 USAGE:\n\
     gbonds [OPTIONS]\n\
@@ -206,7 +210,7 @@ USAGE:\n\
 OPTIONS:\n\
     --data-dir <DIR>       use another data directory\n\
     --library <FILE>       use another library.json\n\
-    --theme <MODE>         auto, dark or light (default: auto)\n\
+    --theme <MODE>         auto, dark or light (default: saved setting)\n\
     --status               print library and analysis status, then exit\n\
     --folders              print connected folders and playlists, then exit\n\
     --scan                 import new or changed files headlessly\n\
@@ -470,21 +474,17 @@ fn run_scan(paths: &AppPaths, force_analysis: bool) -> ExitCode {
 }
 
 fn command_exists(program: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {program} >/dev/null 2>&1"))
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    crate::platform::find_in_path(program).is_some()
 }
 
 // ---------------------------------------------------------------------------
 // TUI
 // ---------------------------------------------------------------------------
 
-fn run_tui(paths: AppPaths, theme: ThemeMode) -> anyhow::Result<()> {
+fn run_tui(paths: AppPaths, theme: Option<ThemeMode>) -> anyhow::Result<()> {
     let mut terminal = ratatui::try_init()?;
     let mut app = App::new(paths, theme);
+    app.detect_cover_graphics();
     if let Err(error) = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture) {
         app.shutdown();
         ratatui::restore();
@@ -493,7 +493,7 @@ fn run_tui(paths: AppPaths, theme: ThemeMode) -> anyhow::Result<()> {
 
     let result = (|| -> anyhow::Result<()> {
         loop {
-            if event::poll(Duration::from_millis(80))? {
+            if event::poll(app.frame_interval())? {
                 // Drain a burst of input (fast wheel scrolling, key repeats)
                 // before redrawing. This keeps scrolling responsive instead of
                 // redrawing once per queued event.

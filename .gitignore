@@ -4,6 +4,9 @@ TODO.md
 # Cargo build output
 /target/
 
+# Windows installer staging and artifacts
+/dist/
+
 # Мусор рабочий
 .DS_Store
 .idea/

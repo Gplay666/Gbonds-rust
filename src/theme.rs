@@ -25,12 +25,11 @@ impl ThemeMode {
         }
     }
 
-    pub fn from_env() -> Self {
+    pub fn from_env_opt() -> Option<Self> {
         env::var("GBONDS_THEME")
             .or_else(|_| env::var("TUI_THEME"))
             .ok()
             .and_then(|value| Self::parse(&value))
-            .unwrap_or(Self::Auto)
     }
 
     pub fn cycle(self) -> Self {
@@ -38,6 +37,14 @@ impl ThemeMode {
             Self::Auto => Self::Dark,
             Self::Dark => Self::Light,
             Self::Light => Self::Auto,
+        }
+    }
+
+    pub fn previous(self) -> Self {
+        match self {
+            Self::Auto => Self::Light,
+            Self::Dark => Self::Auto,
+            Self::Light => Self::Dark,
         }
     }
 
@@ -54,6 +61,7 @@ impl ThemeMode {
 pub struct Theme {
     pub resolved: &'static str,
     pub accent: Color,
+    pub accent_bright: Color,
     pub text: Color,
     pub dim: Color,
     pub border: Color,
@@ -71,14 +79,15 @@ impl Theme {
             ThemeMode::Light => false,
             ThemeMode::Auto => detect_dark_background(),
         };
-        let accent = if resolved_dark {
-            Color::Cyan
+        let (accent, accent_bright) = if resolved_dark {
+            (Color::Cyan, Color::LightCyan)
         } else {
-            Color::Blue
+            (Color::Blue, Color::LightBlue)
         };
         Self {
             resolved: if resolved_dark { "dark" } else { "light" },
             accent,
+            accent_bright,
             text: Color::Reset,
             dim: Color::DarkGray,
             border: Color::DarkGray,

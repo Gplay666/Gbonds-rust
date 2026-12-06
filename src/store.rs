@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 use crate::graph::{Edge, Graph};
 use crate::model::{Library, Track};
 use crate::paths::{display_folder, normalize_folder, path_is_within, utc_now};
+use crate::theme::ThemeMode;
 use crate::util::{append_log, atomic_write_json};
 
 pub const LIBRARY_FORMAT: &str = "tui-music-library";
@@ -19,6 +20,18 @@ pub const PLAYLIST_FORMAT: &str = "tui-music-playlists";
 pub const PLAYLIST_VERSION: u32 = 1;
 pub const STATE_FORMAT: &str = "tui-music-analysis-state";
 pub const STATE_VERSION: u32 = 1;
+pub const SETTINGS_FORMAT: &str = "tui-music-settings";
+pub const SETTINGS_VERSION: u32 = 1;
+pub const DEFAULT_FPS: u8 = 20;
+pub const FPS_MODES: [u8; 5] = [5, 10, 20, 30, 60];
+
+pub fn normalize_fps(fps: u8) -> u8 {
+    if FPS_MODES.contains(&fps) {
+        fps
+    } else {
+        DEFAULT_FPS
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct LoadReport {
@@ -286,6 +299,89 @@ impl FolderStore {
             return;
         }
         self.watch_enabled = enabled;
+        let _ = self.save();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SettingsStore {
+    pub path: PathBuf,
+    pub theme: Option<ThemeMode>,
+    pub fps: u8,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SettingsFile {
+    #[serde(default)]
+    format: String,
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    fps: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct SettingsOut<'a> {
+    format: &'static str,
+    version: u32,
+    saved_at: String,
+    theme: &'a str,
+    fps: u8,
+}
+
+impl SettingsStore {
+    pub fn load(path: PathBuf) -> Self {
+        let mut store = Self {
+            path,
+            theme: None,
+            fps: DEFAULT_FPS,
+            error: None,
+        };
+        let text = match fs::read_to_string(&store.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return store,
+            Err(error) => {
+                store.error = Some(format!("Cannot read settings: {error}"));
+                return store;
+            }
+        };
+        let file: SettingsFile = match serde_json::from_str(&text) {
+            Ok(file) => file,
+            Err(error) => {
+                store.error = Some(format!("Cannot parse settings: {error}"));
+                return store;
+            }
+        };
+        if file.format != SETTINGS_FORMAT || file.version != SETTINGS_VERSION {
+            store.error = Some("Settings have an unknown format or version.".to_string());
+            return store;
+        }
+        store.theme = file.theme.as_deref().and_then(ThemeMode::parse);
+        store.fps = file.fps.map(normalize_fps).unwrap_or(DEFAULT_FPS);
+        store
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let output = SettingsOut {
+            format: SETTINGS_FORMAT,
+            version: SETTINGS_VERSION,
+            saved_at: utc_now(),
+            theme: self.theme.unwrap_or(ThemeMode::Auto).label(),
+            fps: normalize_fps(self.fps),
+        };
+        atomic_write_json(&self.path, &output)
+    }
+
+    pub fn set_theme(&mut self, mode: ThemeMode) {
+        self.theme = Some(mode);
+        let _ = self.save();
+    }
+
+    pub fn set_fps(&mut self, fps: u8) {
+        self.fps = normalize_fps(fps);
         let _ = self.save();
     }
 }
@@ -835,6 +931,34 @@ mod tests {
         let (library, report) = load_library(&path);
         assert!(library.tracks.is_empty());
         assert!(report.error.as_deref().unwrap_or("").contains("format"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_roundtrip_and_invalid_fps_fall_back() {
+        let path = scratch_path("settings");
+        let mut settings = SettingsStore::load(path.clone());
+        assert_eq!(settings.fps, DEFAULT_FPS);
+        assert!(settings.theme.is_none());
+
+        settings.set_theme(crate::theme::ThemeMode::Light);
+        settings.set_fps(60);
+        let loaded = SettingsStore::load(path.clone());
+        assert_eq!(loaded.theme, Some(crate::theme::ThemeMode::Light));
+        assert_eq!(loaded.fps, 60);
+        assert!(loaded.error.is_none());
+
+        let raw = fs::read_to_string(&path).expect("read settings");
+        assert!(raw.contains("tui-music-settings"));
+        assert!(raw.contains("\"fps\": 60"));
+        fs::write(
+            &path,
+            r#"{"format":"tui-music-settings","version":1,"theme":"dark","fps":7}"#,
+        )
+        .expect("write invalid fps");
+        let loaded = SettingsStore::load(path.clone());
+        assert_eq!(loaded.theme, Some(crate::theme::ThemeMode::Dark));
+        assert_eq!(loaded.fps, DEFAULT_FPS);
         let _ = fs::remove_file(&path);
     }
 }

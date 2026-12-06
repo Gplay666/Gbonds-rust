@@ -2,7 +2,7 @@
 name = "gbonds"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "A terminal music player with local recommendations"
 license = "AGPL-3.0-or-later"
 
@@ -10,8 +10,11 @@ license = "AGPL-3.0-or-later"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crossterm = "0.29"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+lofty = "0.22"
 rand = "0.9"
-ratatui = "0.30"
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 rustfft = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

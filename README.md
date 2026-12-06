@@ -7,7 +7,7 @@ audio, builds a similarity graph, and plays tracks through mpv.
 
 Requirements:
 
-- Rust 1.85 or newer
+- Rust 1.88 or newer
 - ffmpeg and ffprobe in PATH
 - mpv in PATH, with JSON IPC support
 
@@ -42,8 +42,26 @@ cargo install --path . --locked
 
 Cargo puts the binary in `~/.cargo/bin`.
 
-Linux is tested. macOS should work. Windows is not tested because mpv IPC and
-XDG paths differ.
+Linux is tested. macOS uses the same Unix socket transport. Windows playback
+uses mpv named pipes and keeps its cache in `%APPDATA%\gbonds`. The installer and
+the named-pipe transport have been exercised under Wine; physical Windows
+hardware has not been tested yet. The live equalizer uses PulseAudio or
+PipeWire, so on Windows and stock macOS it stays at the quiet baseline until a
+native loopback source is added.
+
+On Windows, run `gbonds-<version>-setup.exe` on 64-bit Windows 10 or 11. The
+installer is per-user and does not need administrator rights. It bundles mpv,
+FFmpeg, and ffprobe, adds a Start Menu shortcut, offers a desktop shortcut, and
+registers an uninstall entry in Settings > Apps. The taskbar shortcut is
+optional: Windows does not provide a supported way to pin unpackaged apps
+automatically, so the installer tries the shell verb and otherwise shows how to
+pin it from the Start Menu.
+
+Run a newer installer to update. Running the same version offers a reinstall.
+Settings and cache stay in `%APPDATA%\gbonds`. The installer is unsigned, so
+SmartScreen may show a warning.
+
+To build the installer, see `installer/windows/README.md`.
 
 ## First run
 
@@ -53,18 +71,23 @@ gbonds
 
 Press `o` to add a music folder. gbonds reads tags and filenames, builds the
 similarity graph, and analyzes tracks in the background. Press `?` to see all
-keys. The theme follows the terminal background and can be changed with `t` or
-`GBONDS_THEME`.
+keys. Press `S` for settings: theme, frame rate, cover motion and rendering,
+folder watching, and music folders. The theme follows the terminal background
+and can also be changed with `t` or `GBONDS_THEME`. Album art appears in the
+details pane on wide terminals; `v` changes its motion and `V` changes how it
+is drawn.
 
 ## Data
 
 gbonds stores its cache in `~/.local/share/gbonds` (or
-`$XDG_DATA_HOME/gbonds`):
+`$XDG_DATA_HOME/gbonds`) on Linux and macOS, and in `%APPDATA%\gbonds` on
+Windows:
 
 ```
 library.json          format: tui-music-library, version 1
 folders.json          format: tui-music-folders, version 1
 playlists.json        format: tui-music-playlists, version 1
+settings.json         format: tui-music-settings, version 1
 analysis_state.json   format: tui-music-analysis-state, version 1
 analysis.log
 ```
@@ -80,15 +103,19 @@ preserved.
 Environment variables:
 
 ```
-GBONDS_DATA_DIR        cache directory (default: $XDG_DATA_HOME/gbonds)
+GBONDS_DATA_DIR        cache directory (default: $XDG_DATA_HOME/gbonds, %APPDATA%\gbonds on Windows)
 GBONDS_LIBRARY         library.json path
 GBONDS_FOLDERS         folders.json path
 GBONDS_PLAYLISTS       playlists.json path
+GBONDS_SETTINGS        settings.json path
 GBONDS_ANALYSIS_STATE  analysis_state.json path
 GBONDS_LOG             analysis.log path
 GBONDS_THEME           auto, dark, or light
 GBONDS_BACKGROUND      force dark or light detection
+GBONDS_COVER           static, spin, or disc
+GBONDS_COVER_RENDER    ascii, pixel, or hd
 GBONDS_MPV_AO          mpv audio output (null for silence)
+GBONDS_EQ_DEVICE       equalizer monitor on PulseAudio/PipeWire (default: @DEFAULT_MONITOR@)
 GBONDS_BACKEND         null disables playback
 GBONDS_WATCH_INTERVAL  watcher poll interval in seconds
 ```
@@ -113,6 +140,9 @@ Run `gbonds --help` for all options.
 
 ## Keys
 
+`Space` is `<leader>`. It opens a which-key menu where every listed key runs
+exactly the same action as pressing it normally, so `<leader>q` is `q`.
+
 ```
 j/k, up/down      move selection
 Ctrl-d/Ctrl-u     page down/up
@@ -120,23 +150,85 @@ gg/G              top/bottom
 h/l, Tab          change pane
 1-4               switch view
 f                 jump to playing track
-Enter             play selection
-Space             pause
+Enter             track actions; opens a playlist
+Space             leader menu
+Space Space       fuzzy jump to a view or playlist
 /                 search, n/N next/previous match
+p                 play selection
+c                 pause/resume
+C                 stop playback
+z                 cycle repeat
+x                 toggle shuffle
+v                 cover motion: static / spin / disc
+V                 cover art: ascii / pixel / hd
+S                 settings: theme, frame rate, cover, folders
+qa                add selection to the queue
+qd                remove selection in Queue
+qc                clear the queue
+qq                open Queue
+qA                queue the visible list
+aa                add selection to a playlist
+ad                remove from the current playlist
+an                create an empty playlist
+aA                add the visible list to a playlist
 r, R              similar tracks, radio
-a, A              add selection, visible list to a playlist
-e, E              queue selection, visible list
-s, S              shuffle, repeat
 +/-               volume
 M                 mute
 :                 command line
 ?                 help
-q, ZZ             quit
+:q                quit
 ```
+
+`Enter` on a track opens its action menu. Right-clicking a track opens the
+same menu. The actions include play now, play next, add to queue, add to a
+playlist, similar tracks, radio, track info and the relevant remove action.
+
+`<leader><leader>` opens a fuzzy jump picker. Type to filter views, Queue,
+Playlists and named playlists. Use the arrows or Tab to move the selection,
+then `Enter` to jump.
 
 The mouse wheel scrolls the list. Clicking a track selects it and
 double-clicking plays it. Arrow keys move the selection and scroll the list
 only when the selection reaches an edge.
+
+## Album art
+
+The details pane shows cover art above the track title when the terminal is at
+least 120 columns wide. It follows the playing track; when playback is stopped
+it falls back to the selection. Art comes from the track's embedded picture
+first, then from `cover`, `folder`, `front`, or `album` image files next to the
+track. On shorter windows the art shrinks or hides so the metadata stays
+visible.
+
+`v` cycles static, spin, and disc motion. `V` cycles ASCII, half-block pixel,
+and HD rendering. `:cover MODE` sets one directly, and `GBONDS_COVER` plus
+`GBONDS_COVER_RENDER` set the startup values. HD uses Kitty, Sixel, or iTerm2
+graphics and falls back to half blocks when the terminal does not support them.
+
+Covers are decoded on a background thread and kept in memory. No image files
+are written to the cache.
+
+A compact equalizer sits at the bottom of the details pane. It reads the live
+playback signal from the PulseAudio or PipeWire monitor source, the same
+signal cava uses, and draws real spectrum bars with the active theme colors.
+It animates during playback and returns to a quiet baseline when playback
+pauses or stops. Set `GBONDS_EQ_DEVICE` to capture a different monitor. This
+requires `parec` from the PulseAudio utilities. The metadata and meters keep
+their space; the equalizer hides on windows that are too short.
+
+## Settings
+
+Press `S`, `:s`, or `:settings` to open the settings menu. It changes the
+theme, cover motion and rendering, folder watching, and the animation frame
+rate. Music folders can be added, removed, or rescanned there.
+
+Frame-rate modes are `5`, `10`, `20`, `30`, and `60` fps. Lower modes redraw
+less often and also slow the cover rotation, so they use proportionally fewer
+resources. The default is `20 fps`. Theme and frame rate are saved in
+`settings.json` and restored on the next launch.
+
+gbonds exits only with `:q` or by closing the terminal window. There is no
+single-key quit.
 
 Full key map: `?` in the app.
 
@@ -147,6 +239,8 @@ Type `:` to open the command line. `Tab` completes commands.
 ```
 :scan, :rescan          import new or changed files
 :analyze, :analyze!     analyze missing tracks, re-analyze all
+:s, :settings           open the settings menu
+:fps [MODE]             show or set 5, 10, 20, 30, or 60 fps
 :theme [MODE]           cycle or set auto/dark/light
 :sort FIELD             sort by id, title, artist, album, year, bpm, rating, duration
 :filter TEXT, :clear    set or clear the library filter
@@ -154,7 +248,9 @@ Type `:` to open the command line. `Tab` completes commands.
 :play [ID], :enqueue    play or queue a track
 :playlist ...           add, play, rename, clear
 :watch on|off|toggle    folder watcher
-:w, :wq, :q             save, save and quit, quit
+:cover [MODE]           show or set cover motion and rendering
+:w, :wq                 save, save and keep running
+:q                      quit
 :reload                 reload the cache from disk
 :help, :version         information
 ```

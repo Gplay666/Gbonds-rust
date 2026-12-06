@@ -1,16 +1,26 @@
 use std::env;
+#[cfg(unix)]
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, RwLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::model::Library;
 use crate::paths::format_time;
+use crate::platform::find_in_path;
 use crate::rng::Rng;
+
+/// Playback status does not need to be polled at the animation frame rate.
+/// Keeping this independent lets the UI run at 60 fps without flooding mpv.
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const IPC_TIMEOUT: Duration = Duration::from_secs(2);
+const IPC_START_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct PlayerError(pub String);
@@ -126,45 +136,68 @@ impl Backend for NullBackend {
     fn shutdown(&mut self) {}
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct MpvBackend {
     volume: i32,
     audio_output: Option<String>,
     process: Option<Child>,
-    writer: Option<std::os::unix::net::UnixStream>,
-    reader: Option<BufReader<std::os::unix::net::UnixStream>>,
-    socket_path: Option<PathBuf>,
-    request_id: u64,
+    ipc: Option<MpvIpc>,
+    ipc_path: Option<PathBuf>,
     started: bool,
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 struct MpvBackend {
     reason: String,
 }
 
-#[cfg(unix)]
-impl MpvBackend {
-    fn new(volume: i32, audio_output: Option<String>) -> Self {
+/// mpv JSON IPC over a platform transport: a Unix socket on Unix and a named
+/// pipe on Windows. The reader runs on its own thread so requests can time out
+/// on both platforms instead of blocking the UI forever.
+struct MpvIpc {
+    writer: Box<dyn Write + Send>,
+    lines: Receiver<String>,
+    request_id: u64,
+}
+
+impl MpvIpc {
+    #[cfg(unix)]
+    fn connect(path: &Path) -> std::io::Result<Self> {
+        let writer = std::os::unix::net::UnixStream::connect(path)?;
+        let reader = BufReader::new(writer.try_clone()?);
+        Ok(Self::from_parts(Box::new(writer), reader))
+    }
+
+    #[cfg(windows)]
+    fn connect(path: &Path) -> std::io::Result<Self> {
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        let reader = BufReader::new(writer.try_clone()?);
+        Ok(Self::from_parts(Box::new(writer), reader))
+    }
+
+    fn from_parts(writer: Box<dyn Write + Send>, reader: impl BufRead + Send + 'static) -> Self {
+        let (sender, lines) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("gbonds-mpv-ipc".to_string())
+            .spawn(move || {
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
         Self {
-            volume: volume.clamp(0, 100),
-            audio_output,
-            process: None,
-            writer: None,
-            reader: None,
-            socket_path: None,
+            writer,
+            lines,
             request_id: 0,
-            started: false,
         }
     }
 
     fn request(&mut self, command: Vec<Value>) -> Result<Value, PlayerError> {
-        if !self.started {
-            return Err(PlayerError("mpv is not running.".to_string()));
-        }
-        let (Some(writer), Some(reader)) = (self.writer.as_mut(), self.reader.as_mut()) else {
-            return Err(PlayerError("mpv IPC is not connected.".to_string()));
-        };
         self.request_id += 1;
         let request_id = self.request_id;
         let payload = json!({
@@ -173,18 +206,25 @@ impl MpvBackend {
         });
         let mut bytes = payload.to_string().into_bytes();
         bytes.push(b'\n');
-        writer
+        self.writer
             .write_all(&bytes)
             .map_err(|error| PlayerError(format!("Cannot write to mpv: {error}")))?;
 
+        let deadline = Instant::now() + IPC_TIMEOUT;
         loop {
-            let mut line = String::new();
-            let read = reader
-                .read_line(&mut line)
-                .map_err(|error| PlayerError(format!("mpv IPC did not answer: {error}")))?;
-            if read == 0 {
-                return Err(PlayerError("mpv closed the IPC connection.".to_string()));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(PlayerError("mpv IPC request timed out.".to_string()));
             }
+            let line = match self.lines.recv_timeout(remaining) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(PlayerError("mpv IPC request timed out.".to_string()))
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(PlayerError("mpv closed the IPC connection.".to_string()))
+                }
+            };
             let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
@@ -200,6 +240,30 @@ impl MpvBackend {
             }
             return Ok(message.get("data").cloned().unwrap_or(Value::Null));
         }
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl MpvBackend {
+    fn new(volume: i32, audio_output: Option<String>) -> Self {
+        Self {
+            volume: volume.clamp(0, 100),
+            audio_output,
+            process: None,
+            ipc: None,
+            ipc_path: None,
+            started: false,
+        }
+    }
+
+    fn request(&mut self, command: Vec<Value>) -> Result<Value, PlayerError> {
+        if !self.started {
+            return Err(PlayerError("mpv is not running.".to_string()));
+        }
+        let Some(ipc) = self.ipc.as_mut() else {
+            return Err(PlayerError("mpv IPC is not connected.".to_string()));
+        };
+        ipc.request(command)
     }
 
     fn property_bool(&mut self, name: &str, default: bool) -> bool {
@@ -231,7 +295,35 @@ impl MpvBackend {
     }
 }
 
+/// Returns the mpv IPC endpoint for this process. Unix uses a runtime socket;
+/// Windows uses a named pipe with the same process-unique name.
 #[cfg(unix)]
+fn mpv_ipc_path() -> PathBuf {
+    let runtime = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(env::temp_dir);
+    let mut path = runtime.join(format!("gbonds-{}.sock", std::process::id()));
+    if path.to_string_lossy().len() > 100 {
+        path = env::temp_dir().join(format!("gbonds-{}.sock", std::process::id()));
+    }
+    path
+}
+
+#[cfg(windows)]
+fn mpv_ipc_path() -> PathBuf {
+    PathBuf::from(format!(r"\\.\pipe\gbonds-{}", std::process::id()))
+}
+
+#[cfg(unix)]
+fn remove_ipc_path(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+#[cfg(windows)]
+fn remove_ipc_path(_path: &Path) {}
+
+#[cfg(any(unix, windows))]
 impl Backend for MpvBackend {
     fn name(&self) -> &str {
         "mpv"
@@ -242,23 +334,16 @@ impl Backend for MpvBackend {
             return Ok(());
         }
         self.shutdown();
-        if find_in_path("mpv").is_none() {
+        let Some(mpv) = find_in_path("mpv") else {
             return Err(PlayerError(
                 "mpv is not installed. Install mpv to enable playback.".to_string(),
             ));
-        }
+        };
 
-        let runtime = env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|path| path.is_dir())
-            .unwrap_or_else(env::temp_dir);
-        let mut socket_path = runtime.join(format!("gbonds-{}.sock", std::process::id()));
-        if socket_path.to_string_lossy().len() > 100 {
-            socket_path = env::temp_dir().join(format!("gbonds-{}.sock", std::process::id()));
-        }
-        let _ = fs::remove_file(&socket_path);
+        let ipc_path = mpv_ipc_path();
+        remove_ipc_path(&ipc_path);
 
-        let mut command = Command::new("mpv");
+        let mut command = Command::new(mpv);
         command.args([
             "--no-video",
             "--no-terminal",
@@ -268,7 +353,7 @@ impl Backend for MpvBackend {
             "--audio-display=no",
             "--force-window=no",
             &format!("--volume={}", self.volume),
-            &format!("--input-ipc-server={}", socket_path.display()),
+            &format!("--input-ipc-server={}", ipc_path.display()),
         ]);
         if let Some(audio_output) = &self.audio_output {
             command.arg(format!("--ao={audio_output}"));
@@ -281,9 +366,9 @@ impl Backend for MpvBackend {
             .spawn()
             .map_err(|error| PlayerError(format!("Cannot start mpv: {error}")))?;
         self.process = Some(child);
-        self.socket_path = Some(socket_path.clone());
+        self.ipc_path = Some(ipc_path.clone());
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + IPC_START_TIMEOUT;
         while Instant::now() < deadline {
             if let Some(process) = self.process.as_mut() {
                 if let Ok(Some(status)) = process.try_wait() {
@@ -293,24 +378,14 @@ impl Backend for MpvBackend {
                     )));
                 }
             }
-            if socket_path.exists() {
-                match std::os::unix::net::UnixStream::connect(&socket_path) {
-                    Ok(stream) => {
-                        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                        stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
-                        let reader = stream.try_clone().map(BufReader::new).map_err(|error| {
-                            PlayerError(format!("Cannot clone mpv IPC socket: {error}"))
-                        })?;
-                        self.writer = Some(stream);
-                        self.reader = Some(reader);
-                        self.started = true;
-                        self.set_volume(self.volume)?;
-                        return Ok(());
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(30)),
+            match MpvIpc::connect(&ipc_path) {
+                Ok(ipc) => {
+                    self.ipc = Some(ipc);
+                    self.started = true;
+                    self.set_volume(self.volume)?;
+                    return Ok(());
                 }
-            } else {
-                std::thread::sleep(Duration::from_millis(30));
+                Err(_) => thread::sleep(Duration::from_millis(30)),
             }
         }
         self.shutdown();
@@ -413,8 +488,7 @@ impl Backend for MpvBackend {
         if self.started {
             let _ = self.request(vec![json!("quit")]);
         }
-        self.reader = None;
-        self.writer = None;
+        self.ipc = None;
         self.started = false;
         if let Some(child) = self.process.as_mut() {
             let deadline = Instant::now() + Duration::from_millis(1500);
@@ -422,7 +496,7 @@ impl Backend for MpvBackend {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
                     Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
+                        thread::sleep(Duration::from_millis(20));
                     }
                     _ => {
                         let _ = child.kill();
@@ -433,20 +507,20 @@ impl Backend for MpvBackend {
             }
         }
         self.process = None;
-        if let Some(socket) = self.socket_path.take() {
-            let _ = fs::remove_file(socket);
+        if let Some(path) = self.ipc_path.take() {
+            remove_ipc_path(&path);
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for MpvBackend {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Backend for MpvBackend {
     fn name(&self) -> &str {
         "unavailable"
@@ -555,17 +629,6 @@ impl BackendImpl {
     }
 }
 
-fn find_in_path(program: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    for directory in env::split_paths(&path) {
-        let candidate = directory.join(program);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 fn make_backend(volume: i32) -> BackendImpl {
     let name = env::var("GBONDS_BACKEND")
         .or_else(|_| env::var("TUI_PLAYER_BACKEND"))
@@ -579,17 +642,17 @@ fn make_backend(volume: i32) -> BackendImpl {
     if name != "mpv" {
         return BackendImpl::Null(NullBackend::new(format!("Unknown audio backend: {name}")));
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let audio_output = env::var("GBONDS_MPV_AO")
             .or_else(|_| env::var("TUI_MPV_AO"))
             .ok();
         BackendImpl::Mpv(MpvBackend::new(volume, audio_output))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         BackendImpl::Null(NullBackend::new(
-            "mpv playback is supported on Unix only in this build.",
+            "mpv playback is supported on Unix and Windows in this build.",
         ))
     }
 }
@@ -609,6 +672,7 @@ pub struct Player {
     started: bool,
     saw_playing: bool,
     idle_since: Option<Instant>,
+    last_poll: Instant,
     pub last_error: Option<String>,
     rng: Rng,
 }
@@ -633,6 +697,7 @@ impl Player {
             started: false,
             saw_playing: false,
             idle_since: None,
+            last_poll: Instant::now() - STATUS_POLL_INTERVAL,
             last_error: None,
             rng,
         }
@@ -967,6 +1032,11 @@ impl Player {
         if !self.started || self.current_id.is_none() {
             return;
         }
+        let now = Instant::now();
+        if now.duration_since(self.last_poll) < STATUS_POLL_INTERVAL {
+            return;
+        }
+        self.last_poll = now;
         let state = match self.backend.snapshot() {
             Ok(state) => state,
             Err(error) => {
@@ -1059,5 +1129,42 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn ipc_round_trip() {
+        let path = env::temp_dir().join(format!("gbonds-ipc-test-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind test socket");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone stream"))
+                .read_line(&mut line)
+                .expect("read request");
+            let request: Value = serde_json::from_str(line.trim()).expect("parse request");
+            let request_id = request.get("request_id").cloned().expect("request id");
+            let reply = json!({
+                "request_id": request_id,
+                "error": "success",
+                "data": 42,
+            });
+            stream
+                .write_all(format!("{reply}\n").as_bytes())
+                .expect("write reply");
+        });
+
+        let mut ipc = MpvIpc::connect(&path).expect("connect to test socket");
+        let value = ipc.request(vec![json!("ping")]).expect("request");
+        assert_eq!(value, json!(42));
+        server.join().expect("server thread");
+        let _ = fs::remove_file(&path);
     }
 }

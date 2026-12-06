@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use serde_json::Map;
 
+use crate::cover::{CoverAnimation, CoverRender, CoverState};
 use crate::model::{normalize_text, Library, Track};
 use crate::paths::{display_folder, format_time, path_is_within, AppPaths};
 use crate::player::{Player, PlayerError};
 use crate::rng::Rng;
 use crate::similarity::{radio_track_ids, recommendations};
-use crate::store::{self, FolderStore, PlaylistStore};
+use crate::spectrum::Spectrum;
+use crate::store::{self, FolderStore, PlaylistStore, SettingsStore, FPS_MODES};
 use crate::theme::{Theme, ThemeMode};
 use crate::worker::{ProgressInfo, ScanOutcome, WorkerCommand, WorkerHandle, WorkerMessage};
 
@@ -700,6 +702,22 @@ pub struct FoldersOverlay {
     pub selected: usize,
 }
 
+pub struct SettingsOverlay {
+    pub selected: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsRow {
+    Theme,
+    FrameRate,
+    CoverMotion,
+    CoverArt,
+    Watch,
+    Folder(usize),
+    AddFolder,
+    Rescan,
+}
+
 pub struct InfoOverlay {
     pub id: String,
     pub offset: usize,
@@ -713,6 +731,61 @@ pub struct AnalysisOverlay {
 
 pub struct PlaylistPickerOverlay {
     pub ids: Vec<String>,
+    pub selected: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackAction {
+    Play,
+    PlayNext,
+    AddToQueue,
+    AddToPlaylist,
+    Similar,
+    Radio,
+    Info,
+    RemoveFromQueue,
+    RemoveFromPlaylist,
+    RemoveFromLibrary,
+}
+
+impl TrackAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            TrackAction::Play => "Play now",
+            TrackAction::PlayNext => "Play next",
+            TrackAction::AddToQueue => "Add to queue",
+            TrackAction::AddToPlaylist => "Add to playlist…",
+            TrackAction::Similar => "Similar tracks",
+            TrackAction::Radio => "Start radio",
+            TrackAction::Info => "Track info",
+            TrackAction::RemoveFromQueue => "Remove from queue",
+            TrackAction::RemoveFromPlaylist => "Remove from playlist",
+            TrackAction::RemoveFromLibrary => "Remove from library",
+        }
+    }
+}
+
+pub struct TrackMenuOverlay {
+    pub id: String,
+    pub actions: Vec<TrackAction>,
+    pub selected: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JumpTarget {
+    View(View),
+    Playlist(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct JumpEntry {
+    pub label: String,
+    pub detail: String,
+    pub target: JumpTarget,
+}
+
+pub struct JumpOverlay {
+    pub query: String,
     pub selected: usize,
 }
 
@@ -733,16 +806,21 @@ pub struct ConfirmOverlay {
 pub enum Overlay {
     Help(HelpOverlay),
     Folders(FoldersOverlay),
+    Settings(SettingsOverlay),
     Info(InfoOverlay),
     Analysis(AnalysisOverlay),
     PlaylistPicker(PlaylistPickerOverlay),
     Confirm(ConfirmOverlay),
+    Leader,
+    Track(TrackMenuOverlay),
+    Jump(JumpOverlay),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingKey {
     G,
-    Z,
+    Queue,
+    Playlist,
 }
 
 // ---------------------------------------------------------------------------
@@ -784,6 +862,10 @@ pub struct App {
 
     pub theme_mode: ThemeMode,
     pub theme: Theme,
+    pub cover: CoverState,
+    pub spectrum: Spectrum,
+    pub prefs: SettingsStore,
+    pub fps: u8,
 
     pub width: u16,
     pub height: u16,
@@ -793,7 +875,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(paths: AppPaths, theme_mode: ThemeMode) -> Self {
+    pub fn new(paths: AppPaths, theme_override: Option<ThemeMode>) -> Self {
+        let mut prefs = SettingsStore::load(paths.settings.clone());
+        let theme_mode = theme_override
+            .or_else(ThemeMode::from_env_opt)
+            .or(prefs.theme)
+            .unwrap_or(ThemeMode::Auto);
+        prefs.theme = Some(theme_mode);
+        let fps = prefs.fps;
         let (library, report) = store::load_library(&paths.library);
         let library = Arc::new(RwLock::new(library));
         let mut folders = FolderStore::load(paths.folders.clone());
@@ -837,6 +926,10 @@ impl App {
             should_quit: false,
             theme_mode,
             theme: Theme::for_mode(theme_mode),
+            cover: CoverState::new(CoverAnimation::from_env(), CoverRender::from_env()),
+            spectrum: Spectrum::new(),
+            prefs,
+            fps,
             width: 120,
             height: 40,
             rng: Rng::from_time(),
@@ -887,8 +980,14 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.spectrum.stop();
+        self.cover.shutdown();
         self.worker.shutdown();
         self.player.shutdown();
+    }
+
+    pub fn detect_cover_graphics(&mut self) {
+        self.cover.detect_graphics();
     }
 
     pub fn sidebar_visible(&self) -> bool {
@@ -900,6 +999,24 @@ impl App {
             .read()
             .map(|library| library.tracks.len())
             .unwrap_or(0)
+    }
+
+    pub fn frame_interval(&self) -> Duration {
+        Duration::from_millis((1000 / self.fps.max(1) as u64).max(1))
+    }
+
+    pub fn settings_rows(&self) -> Vec<SettingsRow> {
+        let mut rows = vec![
+            SettingsRow::Theme,
+            SettingsRow::FrameRate,
+            SettingsRow::CoverMotion,
+            SettingsRow::CoverArt,
+            SettingsRow::Watch,
+        ];
+        rows.extend((0..self.folders.folders.len()).map(SettingsRow::Folder));
+        rows.push(SettingsRow::AddFolder);
+        rows.push(SettingsRow::Rescan);
+        rows
     }
 
     pub fn edge_count(&self) -> usize {
@@ -1006,6 +1123,15 @@ impl App {
         self.player.current_id.clone()
     }
 
+    /// The track Details should follow. A stopped player keeps its last queue
+    /// item loaded for resume, so that item must not mask the selection.
+    pub fn active_track_id(&self) -> Option<String> {
+        match self.player.state() {
+            "playing" | "paused" => self.player.current_id.clone(),
+            _ => None,
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Status helpers
     // -----------------------------------------------------------------------
@@ -1033,6 +1159,19 @@ impl App {
             StatusKind::Working => "WORKING",
             StatusKind::Success => "OK",
             StatusKind::Error => "ERROR",
+        }
+    }
+
+    pub fn prefix_hint(&self) -> Option<&'static str> {
+        match self.pending {
+            Some(PendingKey::G) => Some(" g · g top · Esc cancel"),
+            Some(PendingKey::Queue) => {
+                Some(" queue · qa add · qd remove · qc clear · qq open · qA visible · Esc cancel")
+            }
+            Some(PendingKey::Playlist) => {
+                Some(" playlist · aa add · ad remove · an new · aA visible · Esc cancel")
+            }
+            None => None,
         }
     }
 
@@ -1146,20 +1285,9 @@ impl App {
                         self.handle_normal_key(key);
                     }
                 }
-                PendingKey::Z => {
-                    if matches!(
-                        key.code,
-                        KeyCode::Char('Z') | KeyCode::Char('Q') | KeyCode::Char('q')
-                    ) {
-                        self.should_quit = true;
-                    }
-                }
+                PendingKey::Queue => self.handle_queue_prefix_key(key),
+                PendingKey::Playlist => self.handle_playlist_prefix_key(key),
             }
-            return;
-        }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
             return;
         }
 
@@ -1174,12 +1302,14 @@ impl App {
             return;
         }
 
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char(':') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(':') if !control && !alt => {
                 self.start_prompt(PromptKind::Command);
                 return;
             }
-            KeyCode::Char('/') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('/') if !control && !alt => {
                 let mut prompt = PromptState::new(PromptKind::Search);
                 prompt.value = self.library_state.query.clone();
                 prompt.cursor = prompt.value.len();
@@ -1187,19 +1317,27 @@ impl App {
                 self.prompt = Some(prompt);
                 return;
             }
-            KeyCode::Char('?') => {
+            KeyCode::Char('?') if !control => {
                 self.open_help();
                 return;
             }
-            KeyCode::Char('q') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
+            KeyCode::Char(' ') if !control && !alt => {
+                self.open_leader_menu();
                 return;
             }
-            KeyCode::Char('Z') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.pending = Some(PendingKey::Z);
+            KeyCode::Char('S') if !control && !alt => {
+                self.open_settings();
                 return;
             }
-            KeyCode::Char('g') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('q') if !control && !alt => {
+                self.pending = Some(PendingKey::Queue);
+                return;
+            }
+            KeyCode::Char('a') if !control && !alt => {
+                self.pending = Some(PendingKey::Playlist);
+                return;
+            }
+            KeyCode::Char('g') if !control && !alt => {
                 self.pending = Some(PendingKey::G);
                 return;
             }
@@ -1211,7 +1349,7 @@ impl App {
                 self.switch_view_from_shortcut(self.view.previous());
                 return;
             }
-            KeyCode::Char(digit) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(digit) if !control && !alt => {
                 if let Some(view) = View::from_digit(digit) {
                     self.switch_view_from_shortcut(view);
                     return;
@@ -1224,23 +1362,26 @@ impl App {
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('h') => self.focus_left(),
-            KeyCode::Char('l') => self.focus_right(),
+            KeyCode::Char('h') if !control => self.focus_left(),
+            KeyCode::Char('l') if !control => self.focus_right(),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.move_selection(PAGE_STEP as isize)
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.move_selection(-(PAGE_STEP as isize))
-            }
+            KeyCode::Char('d') if control => self.move_selection(PAGE_STEP as isize),
+            KeyCode::Char('u') if control => self.move_selection(-(PAGE_STEP as isize)),
             KeyCode::PageDown => self.move_selection(PAGE_STEP as isize),
             KeyCode::PageUp => self.move_selection(-(PAGE_STEP as isize)),
             KeyCode::Home => self.move_selection(isize::MIN / 2),
             KeyCode::End | KeyCode::Char('G') => self.move_selection(isize::MAX / 2),
-            KeyCode::Enter => self.activate_selected(),
-            KeyCode::Char(' ') => self.toggle_playback(),
+            KeyCode::Enter => self.enter_selected(),
+            KeyCode::Char('p') if !control => self.play_selected(),
+            KeyCode::Char('c') if !control => self.pause_resume(),
+            KeyCode::Char('C') if !control => self.stop_playback(),
+            KeyCode::Char('z') if !control => self.cycle_repeat(),
+            KeyCode::Char('x') if !control => self.toggle_shuffle(),
+            KeyCode::Char('v') if !control => self.cycle_cover_animation(),
+            KeyCode::Char('V') if !control => self.cycle_cover_render(),
             KeyCode::Char('>') => self.next_track(),
             KeyCode::Char('<') => self.previous_track(),
             KeyCode::Char(']') => self.seek_relative(5.0),
@@ -1248,10 +1389,6 @@ impl App {
             KeyCode::Char('+') | KeyCode::Char('=') => self.change_volume(5),
             KeyCode::Char('-') => self.change_volume(-5),
             KeyCode::Char('M') => self.mute_toggle(),
-            KeyCode::Char('s') => self.toggle_shuffle(),
-            KeyCode::Char('S') => self.cycle_repeat(),
-            KeyCode::Char('e') => self.enqueue_selected(),
-            KeyCode::Char('E') => self.enqueue_all_visible(),
             KeyCode::Char('r') => {
                 if self.view == View::Playlists && self.playlist_pane == PlaylistPane::List {
                     self.rename_playlist_prompt();
@@ -1262,17 +1399,6 @@ impl App {
             KeyCode::Char('n') => self.search_next(true),
             KeyCode::Char('N') => self.search_next(false),
             KeyCode::Char('R') => self.action_radio(),
-            KeyCode::Char('a') => {
-                if self.view == View::Playlists && self.playlist_pane == PlaylistPane::List {
-                    self.start_prompt(PromptKind::NewPlaylist {
-                        add_ids: Vec::new(),
-                    });
-                } else {
-                    self.add_to_playlist(false);
-                }
-            }
-            KeyCode::Char('A') => self.add_to_playlist(true),
-            KeyCode::Char('x') => self.remove_selected_soft(),
             KeyCode::Char('D') => self.remove_track_prompt(),
             KeyCode::Char('J') => self.move_item(1),
             KeyCode::Char('K') => self.move_item(-1),
@@ -1289,10 +1415,55 @@ impl App {
             KeyCode::Char('I') => self.open_analysis(),
             KeyCode::Char('F') => self.cycle_sort(),
             KeyCode::Char('f') => self.jump_to_current(),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {}
-            KeyCode::Char('C') => self.clear_queue_prompt(),
-            KeyCode::Char('g') => self.move_selection(isize::MIN / 2),
             _ => {}
+        }
+    }
+
+    fn handle_queue_prefix_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            self.info("Queue action cancelled");
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.warn("Queue: qa add · qd remove · qc clear · qq open");
+            return;
+        }
+        match key.code {
+            KeyCode::Char('a') => self.enqueue_selected(),
+            KeyCode::Char('d') => {
+                if self.view != View::Queue {
+                    self.warn("Open the queue with qq, select a track, then press qd");
+                    return;
+                }
+                self.remove_selected_soft();
+            }
+            KeyCode::Char('c') => self.clear_queue_prompt(),
+            KeyCode::Char('q') => {
+                self.switch_view_from_shortcut(View::Queue);
+                self.success("Queue view");
+            }
+            KeyCode::Char('A') => self.enqueue_all_visible(),
+            _ => self.warn("Queue: qa add · qd remove · qc clear · qq open · qA visible"),
+        }
+    }
+
+    fn handle_playlist_prefix_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            self.info("Playlist action cancelled");
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.warn("Playlist: aa add · ad remove · aA visible · an new");
+            return;
+        }
+        match key.code {
+            KeyCode::Char('a') => self.add_to_playlist(false),
+            KeyCode::Char('A') => self.add_to_playlist(true),
+            KeyCode::Char('d') => self.remove_from_playlist(),
+            KeyCode::Char('n') => self.start_prompt(PromptKind::NewPlaylist {
+                add_ids: Vec::new(),
+            }),
+            _ => self.warn("Playlist: aa add · ad remove · aA visible · an new"),
         }
     }
 
@@ -1306,20 +1477,19 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.handle_track_click(mouse.column, mouse.row)
             }
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.handle_track_right_click(mouse.column, mouse.row)
+            }
             _ => {}
         }
     }
 
-    fn handle_track_click(&mut self, column: u16, row: u16) {
-        let Some(hitbox) = self.table_hitbox else {
-            return;
-        };
+    fn select_track_row(&mut self, column: u16, row: u16) -> Option<(View, usize)> {
+        let hitbox = self.table_hitbox?;
         if !hitbox.contains(column, row) || hitbox.view != self.view {
-            return;
+            return None;
         }
-        let Some(index) = hitbox.track_index(row) else {
-            return;
-        };
+        let index = hitbox.track_index(row)?;
 
         self.focus = Focus::Content;
         match hitbox.view {
@@ -1331,19 +1501,34 @@ impl App {
                 self.playlists_state.track_index = index;
             }
         }
+        self.refresh();
+        Some((hitbox.view, index))
+    }
+
+    fn handle_track_click(&mut self, column: u16, row: u16) {
+        let Some((view, index)) = self.select_track_row(column, row) else {
+            return;
+        };
 
         let now = Instant::now();
-        let double_click = self.last_click.is_some_and(|(view, clicked, at)| {
-            view == hitbox.view && clicked == index && now.duration_since(at) <= DOUBLE_CLICK_WINDOW
+        let double_click = self.last_click.is_some_and(|(clicked_view, clicked, at)| {
+            clicked_view == view
+                && clicked == index
+                && now.duration_since(at) <= DOUBLE_CLICK_WINDOW
         });
         self.last_click = if double_click {
             None
         } else {
-            Some((hitbox.view, index, now))
+            Some((view, index, now))
         };
-        self.refresh();
         if double_click {
-            self.activate_selected();
+            self.play_selected();
+        }
+    }
+
+    fn handle_track_right_click(&mut self, column: u16, row: u16) {
+        if self.select_track_row(column, row).is_some() {
+            self.open_track_menu();
         }
     }
 
@@ -1480,7 +1665,7 @@ impl App {
         self.refresh();
     }
 
-    fn activate_selected(&mut self) {
+    fn play_selected(&mut self) {
         self.refresh();
         if self.focus == Focus::Sidebar {
             self.activate_sidebar();
@@ -1498,6 +1683,26 @@ impl App {
                 }
             }
         }
+    }
+
+    fn enter_selected(&mut self) {
+        self.refresh();
+        if self.focus == Focus::Sidebar {
+            self.activate_sidebar();
+            return;
+        }
+        if self.view == View::Playlists && self.playlist_pane == PlaylistPane::List {
+            let Some(name) = self.current_playlist_name() else {
+                self.warn("No playlist selected");
+                return;
+            };
+            self.playlist_pane = PlaylistPane::Tracks;
+            self.focus = Focus::Content;
+            self.refresh();
+            self.info(format!("Playlist: {name}"));
+            return;
+        }
+        self.open_track_menu();
     }
 
     fn activate_sidebar(&mut self) {
@@ -1740,6 +1945,10 @@ impl App {
         }));
     }
 
+    fn open_settings(&mut self) {
+        self.overlay = Some(Overlay::Settings(SettingsOverlay { selected: 0 }));
+    }
+
     fn open_info(&mut self) {
         let Some(id) = self.selected_any_id() else {
             self.warn("Select a track first");
@@ -1772,22 +1981,166 @@ impl App {
             self.warn("Nothing to add");
             return;
         }
-        if self.playlists.names().is_empty() {
-            self.start_prompt(PromptKind::NewPlaylist { add_ids: ids });
-            return;
-        }
         self.overlay = Some(Overlay::PlaylistPicker(PlaylistPickerOverlay {
             ids,
             selected: 0,
         }));
     }
 
+    fn open_leader_menu(&mut self) {
+        self.overlay = Some(Overlay::Leader);
+    }
+
+    fn open_jump_picker(&mut self) {
+        self.overlay = Some(Overlay::Jump(JumpOverlay {
+            query: String::new(),
+            selected: 0,
+        }));
+    }
+
+    pub fn jump_matches(&self, query: &str) -> Vec<JumpEntry> {
+        let entries = self.jump_entries();
+        let query = normalize_text(query);
+        if query.is_empty() {
+            return entries;
+        }
+        let mut matches: Vec<(i64, usize, JumpEntry)> = entries
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                fuzzy_score(&query, &format!("{} {}", entry.label, entry.detail))
+                    .map(|score| (score, index, entry))
+            })
+            .collect();
+        matches.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        matches.into_iter().map(|(_, _, entry)| entry).collect()
+    }
+
+    fn jump_entries(&self) -> Vec<JumpEntry> {
+        let mut entries = vec![
+            JumpEntry {
+                label: "Library".to_string(),
+                detail: format!("view · {} tracks", self.library_state.ids.len()),
+                target: JumpTarget::View(View::Library),
+            },
+            JumpEntry {
+                label: "For You".to_string(),
+                detail: "view · recommendations".to_string(),
+                target: JumpTarget::View(View::ForYou),
+            },
+            JumpEntry {
+                label: "Queue".to_string(),
+                detail: format!("view · {} tracks", self.player.queue.len()),
+                target: JumpTarget::View(View::Queue),
+            },
+            JumpEntry {
+                label: "Playlists".to_string(),
+                detail: format!("view · {} playlists", self.playlists.names().len()),
+                target: JumpTarget::View(View::Playlists),
+            },
+        ];
+        for name in self.playlists.names() {
+            let count = self.playlists.count(&name);
+            entries.push(JumpEntry {
+                label: name.clone(),
+                detail: format!("playlist · {count} tracks"),
+                target: JumpTarget::Playlist(name),
+            });
+        }
+        entries
+    }
+
+    fn jump_to(&mut self, target: JumpTarget) {
+        match target {
+            JumpTarget::View(view) => {
+                self.switch_view_from_shortcut(view);
+                self.success(format!("Jumped to {}", view.label()));
+            }
+            JumpTarget::Playlist(name) => {
+                if let Some(index) = self.playlists.names().iter().position(|item| item == &name) {
+                    self.playlists_state.select_playlist(index);
+                }
+                self.view = View::Playlists;
+                self.focus = Focus::Content;
+                self.playlist_pane = PlaylistPane::Tracks;
+                self.refresh();
+                self.success(format!("Playlist: {name}"));
+            }
+        }
+    }
+
+    fn open_track_menu(&mut self) {
+        let Some(id) = self.selected_any_id() else {
+            self.warn("Select a track first");
+            return;
+        };
+        let actions = track_actions_for(self.view, self.playlist_pane);
+        self.overlay = Some(Overlay::Track(TrackMenuOverlay {
+            id,
+            actions,
+            selected: 0,
+        }));
+    }
+
+    fn run_track_action(&mut self, id: &str, action: TrackAction) {
+        match action {
+            TrackAction::Play => self.play_selected(),
+            TrackAction::PlayNext => {
+                self.player.enqueue_track(id, true);
+                self.success(format!("Playing {} next", self.label_for(id)));
+            }
+            TrackAction::AddToQueue => {
+                self.player.enqueue_track(id, false);
+                self.success(format!("Queued {}", self.label_for(id)));
+            }
+            TrackAction::AddToPlaylist => self.open_playlist_picker(vec![id.to_string()]),
+            TrackAction::Similar => self.action_recommendations(),
+            TrackAction::Radio => self.action_radio(),
+            TrackAction::Info => {
+                self.overlay = Some(Overlay::Info(InfoOverlay {
+                    id: id.to_string(),
+                    offset: 0,
+                }))
+            }
+            TrackAction::RemoveFromQueue => self.remove_from_queue(),
+            TrackAction::RemoveFromPlaylist => self.remove_from_playlist(),
+            TrackAction::RemoveFromLibrary => {
+                let label = self.label_for(id);
+                self.open_confirm(
+                    format!("Remove “{label}” from the library cache? The file stays on disk."),
+                    ConfirmAction::RemoveTrack(id.to_string()),
+                );
+            }
+        }
+    }
+
+    fn remove_from_queue(&mut self) {
+        if self.view != View::Queue {
+            self.warn("Open the queue and select a track first");
+            return;
+        }
+        self.remove_selected_soft();
+    }
+
+    fn remove_from_playlist(&mut self) {
+        if self.view != View::Playlists || self.playlist_pane != PlaylistPane::Tracks {
+            self.warn("Open a playlist and select a track first");
+            return;
+        }
+        if self.current_playlist_name().is_none() {
+            self.warn("No playlist selected");
+            return;
+        }
+        self.remove_selected_soft();
+    }
+
     fn handle_overlay_key(&mut self, mut overlay: Overlay, key: KeyEvent) {
         let mut keep = true;
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match &mut overlay {
             Overlay::Help(state) => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => keep = false,
+                KeyCode::Esc | KeyCode::Char('?') => keep = false,
                 KeyCode::Char('j') | KeyCode::Down => state.offset += 1,
                 KeyCode::Char('k') | KeyCode::Up => state.offset = state.offset.saturating_sub(1),
                 KeyCode::Char('d') if control => state.offset += PAGE_STEP,
@@ -1801,7 +2154,7 @@ impl App {
                 _ => {}
             },
             Overlay::Folders(state) => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => keep = false,
+                KeyCode::Esc => keep = false,
                 KeyCode::Char('j') | KeyCode::Down => {
                     state.selected = clamp_index(state.selected + 1, self.folders.folders.len());
                 }
@@ -1843,8 +2196,68 @@ impl App {
                 }
                 _ => {}
             },
+            Overlay::Settings(state) => {
+                let rows = self.settings_rows();
+                let length = rows.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('S') => keep = false,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        state.selected = clamp_index(state.selected + 1, length);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        state.selected = state.selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('g') => state.selected = 0,
+                    KeyCode::Char('G') | KeyCode::End => {
+                        state.selected = length.saturating_sub(1);
+                    }
+                    KeyCode::Char('h') | KeyCode::Left if !control && !alt => {
+                        if let Some(row) = rows.get(state.selected).copied() {
+                            self.adjust_setting(row, -1);
+                        }
+                    }
+                    KeyCode::Char('l') | KeyCode::Right if !control && !alt => {
+                        if let Some(row) = rows.get(state.selected).copied() {
+                            self.adjust_setting(row, 1);
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') if !control && !alt => {
+                        if let Some(row) = rows.get(state.selected).copied() {
+                            if self.run_settings_row(row) {
+                                keep = false;
+                            }
+                        }
+                    }
+                    KeyCode::Char('a') | KeyCode::Char('o') if !control && !alt => {
+                        self.start_prompt(PromptKind::AddFolder);
+                        keep = false;
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete => {
+                        if let Some(SettingsRow::Folder(index)) = rows.get(state.selected).copied()
+                        {
+                            if let Some(folder) = self.folders.folders.get(index).cloned() {
+                                self.open_confirm(
+                                    format!(
+                                        "Remove {} from the library? Tracks from this folder will be removed from the cache. Files stay on disk.",
+                                        display_folder(&folder)
+                                    ),
+                                    ConfirmAction::RemoveFolder(folder),
+                                );
+                                keep = false;
+                            }
+                        }
+                    }
+                    KeyCode::Char('w') if !control && !alt => self.toggle_watch(),
+                    KeyCode::Char('t') if !control && !alt => self.cycle_theme(),
+                    KeyCode::Char('r') if !control && !alt => {
+                        self.start_scan(false);
+                        keep = false;
+                    }
+                    _ => {}
+                }
+            }
             Overlay::Info(state) => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('i') => keep = false,
+                KeyCode::Esc | KeyCode::Char('i') => keep = false,
                 KeyCode::Char('j') | KeyCode::Down => state.offset += 1,
                 KeyCode::Char('k') | KeyCode::Up => state.offset = state.offset.saturating_sub(1),
                 KeyCode::Char('d') if control => state.offset += PAGE_STEP,
@@ -1856,7 +2269,7 @@ impl App {
                 _ => {}
             },
             Overlay::Analysis(state) => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('I') => keep = false,
+                KeyCode::Esc | KeyCode::Char('I') => keep = false,
                 KeyCode::Char('j') | KeyCode::Down => state.offset += 1,
                 KeyCode::Char('k') | KeyCode::Up => state.offset = state.offset.saturating_sub(1),
                 KeyCode::Char('d') if control => state.offset += PAGE_STEP,
@@ -1870,33 +2283,120 @@ impl App {
                 }
                 _ => {}
             },
-            Overlay::PlaylistPicker(state) => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => keep = false,
+            Overlay::PlaylistPicker(state) => {
+                let names_len = self.playlists.names().len();
+                match key.code {
+                    KeyCode::Esc => keep = false,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        state.selected = clamp_index(state.selected + 1, names_len + 1);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        state.selected = state.selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('g') => state.selected = 0,
+                    KeyCode::Char('G') | KeyCode::End => state.selected = names_len,
+                    KeyCode::Enter => {
+                        if state.selected >= names_len {
+                            let ids = state.ids.clone();
+                            self.start_prompt(PromptKind::NewPlaylist { add_ids: ids });
+                            keep = false;
+                        } else if let Some(name) =
+                            self.playlists.names().get(state.selected).cloned()
+                        {
+                            match self.playlists.add(&name, &state.ids) {
+                                Ok(count) => {
+                                    self.success(format!("Added {count} track(s) to “{name}”"));
+                                    keep = false;
+                                }
+                                Err(error) => self.warn(error),
+                            }
+                        }
+                    }
+                    KeyCode::Char('a') => {
+                        let ids = state.ids.clone();
+                        self.start_prompt(PromptKind::NewPlaylist { add_ids: ids });
+                        keep = false;
+                    }
+                    _ => {}
+                }
+            }
+            Overlay::Leader => match key.code {
+                KeyCode::Esc => keep = false,
+                KeyCode::Char(' ') if !control && !alt => {
+                    self.open_jump_picker();
+                    keep = false;
+                }
+                _ => {
+                    // The leader menu is a which-key map: every listed key
+                    // runs exactly the same action as pressing it normally.
+                    keep = false;
+                    self.overlay = None;
+                    self.handle_key(key);
+                }
+            },
+            Overlay::Track(state) => match key.code {
+                KeyCode::Esc => keep = false,
                 KeyCode::Char('j') | KeyCode::Down => {
-                    state.selected = clamp_index(state.selected + 1, self.playlists.names().len());
+                    state.selected = clamp_index(state.selected + 1, state.actions.len());
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
                     state.selected = state.selected.saturating_sub(1);
                 }
                 KeyCode::Char('g') => state.selected = 0,
                 KeyCode::Char('G') | KeyCode::End => {
-                    state.selected = self.playlists.names().len().saturating_sub(1);
+                    state.selected = state.actions.len().saturating_sub(1);
                 }
                 KeyCode::Enter => {
-                    if let Some(name) = self.playlists.names().get(state.selected).cloned() {
-                        match self.playlists.add(&name, &state.ids) {
-                            Ok(count) => {
-                                self.success(format!("Added {count} track(s) to “{name}”"));
-                                keep = false;
-                            }
-                            Err(error) => self.warn(error),
-                        }
-                    }
+                    let id = state.id.clone();
+                    let action = state
+                        .actions
+                        .get(state.selected)
+                        .copied()
+                        .unwrap_or(TrackAction::Play);
+                    self.overlay = None;
+                    self.run_track_action(&id, action);
+                    return;
                 }
-                KeyCode::Char('a') => {
-                    let ids = state.ids.clone();
-                    self.start_prompt(PromptKind::NewPlaylist { add_ids: ids });
-                    keep = false;
+                _ => {}
+            },
+            Overlay::Jump(state) => match key.code {
+                KeyCode::Esc => keep = false,
+                KeyCode::Up => state.selected = state.selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Tab => {
+                    let count = self.jump_matches(&state.query).len();
+                    state.selected = clamp_index(state.selected + 1, count);
+                }
+                KeyCode::BackTab => state.selected = state.selected.saturating_sub(1),
+                KeyCode::Home => state.selected = 0,
+                KeyCode::End => {
+                    let count = self.jump_matches(&state.query).len();
+                    state.selected = count.saturating_sub(1);
+                }
+                KeyCode::PageUp => state.selected = state.selected.saturating_sub(5),
+                KeyCode::PageDown => {
+                    let count = self.jump_matches(&state.query).len();
+                    state.selected = clamp_index(state.selected + 5, count);
+                }
+                KeyCode::Backspace => {
+                    state.query.pop();
+                    state.selected = 0;
+                }
+                KeyCode::Char('u') if control => {
+                    state.query.clear();
+                    state.selected = 0;
+                }
+                KeyCode::Enter => {
+                    let matches = self.jump_matches(&state.query);
+                    if let Some(entry) = matches.get(state.selected).cloned() {
+                        self.overlay = None;
+                        self.jump_to(entry.target);
+                        return;
+                    }
+                    self.warn("No matching destination");
+                }
+                KeyCode::Char(character) if !control && !alt => {
+                    state.query.push(character);
+                    state.selected = 0;
                 }
                 _ => {}
             },
@@ -1907,7 +2407,7 @@ impl App {
                     self.run_confirm(action);
                     return;
                 }
-                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                     keep = false;
                 }
                 _ => {}
@@ -2022,20 +2522,27 @@ impl App {
         self.play_ids_from(&ids, &selected);
     }
 
-    fn toggle_playback(&mut self) {
+    fn pause_resume(&mut self) {
         if self.player.current_id.is_none() {
-            match self.view {
-                View::Queue => self.play_queue_selection(),
-                View::Playlists => self.play_playlist_from(self.playlists_state.track_index),
-                View::ForYou => self.play_recommendation_selection(),
-                View::Library => self.play_library_selection(),
-            }
+            self.info("Nothing is playing. Press p to start a track.");
             return;
         }
         match self.player.toggle() {
-            Ok(()) => {}
+            Ok(()) => {
+                let state = if self.player.state() == "paused" {
+                    "Paused"
+                } else {
+                    "Playing"
+                };
+                self.info(state);
+            }
             Err(error) => self.player_error(error),
         }
+    }
+
+    fn stop_playback(&mut self) {
+        self.player.stop();
+        self.success("Playback stopped");
     }
 
     fn next_track(&mut self) {
@@ -2710,15 +3217,120 @@ impl App {
         }
     }
 
+    fn adjust_setting(&mut self, row: SettingsRow, direction: isize) {
+        match row {
+            SettingsRow::Theme => {
+                let mode = if direction < 0 {
+                    self.theme_mode.previous()
+                } else {
+                    self.theme_mode.cycle()
+                };
+                self.set_theme(mode);
+            }
+            SettingsRow::FrameRate => self.cycle_fps(direction),
+            SettingsRow::CoverMotion => {
+                let animation = if direction < 0 {
+                    self.cover.animation.previous()
+                } else {
+                    self.cover.animation.next()
+                };
+                self.cover.set_animation(animation);
+                self.success(format!("Cover motion: {}", animation.label()));
+            }
+            SettingsRow::CoverArt => {
+                let render = if direction < 0 {
+                    self.cover.render.previous()
+                } else {
+                    self.cover.render.next()
+                };
+                self.cover.set_render(render);
+                if render == CoverRender::Hd && !self.cover.hd_available() {
+                    self.info("Cover art: hd (no terminal graphics, using pixel)");
+                } else {
+                    self.success(format!("Cover art: {}", self.cover.render_label()));
+                }
+            }
+            SettingsRow::Watch => self.toggle_watch(),
+            SettingsRow::Folder(_) | SettingsRow::AddFolder | SettingsRow::Rescan => {}
+        }
+    }
+
+    /// Returns true when the settings overlay should close.
+    fn run_settings_row(&mut self, row: SettingsRow) -> bool {
+        match row {
+            SettingsRow::Theme => self.cycle_theme(),
+            SettingsRow::FrameRate => self.cycle_fps(1),
+            SettingsRow::CoverMotion => self.cycle_cover_animation(),
+            SettingsRow::CoverArt => self.cycle_cover_render(),
+            SettingsRow::Watch => self.toggle_watch(),
+            SettingsRow::AddFolder => {
+                self.start_prompt(PromptKind::AddFolder);
+                return true;
+            }
+            SettingsRow::Rescan => {
+                self.start_scan(false);
+                return true;
+            }
+            SettingsRow::Folder(index) => {
+                if let Some(folder) = self.folders.folders.get(index).cloned() {
+                    self.start_scan_roots(vec![folder], false, true);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn set_theme(&mut self, mode: ThemeMode) {
         self.theme_mode = mode;
         self.theme = Theme::for_mode(mode);
+        self.prefs.set_theme(mode);
         let resolved = self.theme.resolved;
         self.success(format!("Theme: {} ({resolved})", mode.label()));
     }
 
+    fn set_fps(&mut self, fps: u8) {
+        if !FPS_MODES.contains(&fps) {
+            self.warn("Frame rate must be 5, 10, 20, 30 or 60 fps");
+            return;
+        }
+        if self.fps == fps {
+            return;
+        }
+        self.fps = fps;
+        self.prefs.set_fps(fps);
+        self.success(format!("Frame rate: {fps} fps"));
+    }
+
+    fn cycle_fps(&mut self, direction: isize) {
+        let index = FPS_MODES
+            .iter()
+            .position(|fps| *fps == self.fps)
+            .unwrap_or(FPS_MODES.len() - 1);
+        let next = if direction < 0 {
+            (index + FPS_MODES.len() - 1) % FPS_MODES.len()
+        } else {
+            (index + 1) % FPS_MODES.len()
+        };
+        self.set_fps(FPS_MODES[next]);
+    }
+
     fn cycle_theme(&mut self) {
         self.set_theme(self.theme_mode.cycle());
+    }
+
+    fn cycle_cover_animation(&mut self) {
+        let animation = self.cover.cycle_animation();
+        self.success(format!("Cover motion: {}", animation.label()));
+    }
+
+    fn cycle_cover_render(&mut self) {
+        let render = self.cover.cycle_render();
+        if render == CoverRender::Hd && !self.cover.hd_available() {
+            self.info("Cover art: hd (no terminal graphics, using pixel)");
+        } else {
+            self.success(format!("Cover art: {}", self.cover.render_label()));
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2739,11 +3351,11 @@ impl App {
             None => (input, ""),
         };
         match command {
-            "q" | "quit" | "qa" | "q!" => self.should_quit = true,
+            "q" => self.should_quit = true,
             "w" | "write" | "save" => self.save_all(),
             "wq" | "x" => {
                 self.save_all();
-                self.should_quit = true;
+                self.info("Saved. Use :q to quit.");
             }
             "scan" | "rescan" | "refresh" => self.start_scan(false),
             "analyze" | "analyze!" => {
@@ -2757,6 +3369,19 @@ impl App {
                     self.start_scan(false);
                 }
             }
+            "s" | "settings" => self.open_settings(),
+            "fps" | "framerate" => {
+                if rest.is_empty() {
+                    self.info(format!(
+                        "Frame rate: {} fps (5, 10, 20, 30 or 60)",
+                        self.fps
+                    ));
+                } else if let Ok(fps) = rest.parse::<u8>() {
+                    self.set_fps(fps);
+                } else {
+                    self.warn("Frame rate must be 5, 10, 20, 30 or 60 fps");
+                }
+            }
             "theme" => {
                 if rest.is_empty() {
                     self.cycle_theme();
@@ -2764,6 +3389,26 @@ impl App {
                     self.set_theme(mode);
                 } else {
                     self.warn("Theme must be auto, dark or light");
+                }
+            }
+            "cover" => {
+                if rest.is_empty() {
+                    self.info(format!(
+                        "Cover: {}. Use :cover static|spin|disc|ascii|pixel|hd",
+                        self.cover.status_label()
+                    ));
+                } else if let Some(animation) = CoverAnimation::parse(rest) {
+                    self.cover.set_animation(animation);
+                    self.success(format!("Cover motion: {}", animation.label()));
+                } else if let Some(render) = CoverRender::parse(rest) {
+                    self.cover.set_render(render);
+                    if render == CoverRender::Hd && !self.cover.hd_available() {
+                        self.info("Cover art: hd (no terminal graphics, using pixel)");
+                    } else {
+                        self.success(format!("Cover art: {}", self.cover.render_label()));
+                    }
+                } else {
+                    self.warn("Cover: static, spin, disc, ascii, pixel or hd");
                 }
             }
             "watch" => match rest {
@@ -2826,10 +3471,10 @@ impl App {
             "playlist" | "pl" => self.playlist_command(rest),
             "play" => {
                 if rest.is_empty() {
-                    self.activate_selected();
+                    self.play_selected();
                 } else if rest.chars().all(|character| character.is_ascii_digit()) {
                     self.goto_track(rest);
-                    self.activate_selected();
+                    self.play_selected();
                 } else {
                     self.warn("Usage: :play [track id]");
                 }
@@ -3142,6 +3787,44 @@ impl App {
             self.handle_worker_message(message);
         }
         self.refresh();
+        self.sync_cover();
+        let playing = self.player.state() == "playing";
+        self.cover.tick(playing, self.fps);
+        self.spectrum.tick(playing);
+    }
+
+    fn sync_cover(&mut self) {
+        let target = {
+            let library = match self.library.read() {
+                Ok(library) => library,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let id = self
+                .active_track_id()
+                .filter(|id| library.contains(id))
+                .or_else(|| self.context_target_from(&library));
+            id.and_then(|id| {
+                library.find(&id).map(|track| {
+                    let path = track
+                        .filepath
+                        .as_deref()
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from);
+                    let key = format!(
+                        "{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}",
+                        track.id,
+                        track.filepath.as_deref().unwrap_or_default(),
+                        track.file_mtime_ns,
+                        track.file_size
+                    );
+                    (key, path)
+                })
+            })
+        };
+        match target {
+            Some((key, path)) => self.cover.set_target(Some(key), path),
+            None => self.cover.set_target(None, None),
+        }
     }
 
     fn handle_worker_message(&mut self, message: WorkerMessage) {
@@ -3219,6 +3902,66 @@ impl App {
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
+
+fn track_actions_for(view: View, pane: PlaylistPane) -> Vec<TrackAction> {
+    let mut actions = vec![
+        TrackAction::Play,
+        TrackAction::PlayNext,
+        TrackAction::AddToQueue,
+        TrackAction::AddToPlaylist,
+        TrackAction::Similar,
+        TrackAction::Radio,
+        TrackAction::Info,
+    ];
+    if view == View::Queue {
+        actions.push(TrackAction::RemoveFromQueue);
+    }
+    if view == View::Playlists && pane == PlaylistPane::Tracks {
+        actions.push(TrackAction::RemoveFromPlaylist);
+    }
+    actions.push(TrackAction::RemoveFromLibrary);
+    actions
+}
+
+/// Scores a fuzzy subsequence match. Every whitespace-separated query term
+/// must appear in order. Earlier and adjacent matches score higher.
+fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
+    let query = normalize_text(query);
+    if query.is_empty() {
+        return Some(0);
+    }
+    let haystack: Vec<char> = normalize_text(text).chars().collect();
+    let mut total = 0;
+    for term in query.split_whitespace() {
+        let mut positions = Vec::new();
+        let mut from = 0;
+        for needle in term.chars() {
+            let offset = haystack[from..]
+                .iter()
+                .position(|character| *character == needle)?;
+            let index = from + offset;
+            positions.push(index);
+            from = index + 1;
+        }
+        let first = positions[0];
+        let mut score = 50 - first as i64;
+        if first == 0 {
+            score += 40;
+        } else if haystack.get(first - 1) == Some(&' ') {
+            score += 25;
+        }
+        for pair in positions.windows(2) {
+            let gap = pair[1] - pair[0];
+            score += if gap == 1 {
+                12
+            } else {
+                -((gap - 1) as i64).min(10)
+            };
+        }
+        total += score;
+    }
+    Some(total)
+}
 
 fn tail_log(path: &Path, count: usize) -> Vec<String> {
     let Ok(text) = fs::read_to_string(path) else {
@@ -3410,5 +4153,34 @@ mod tests {
         hitbox.rows = 104;
         assert_eq!(hitbox.track_index(8), Some(103));
         assert_eq!(hitbox.track_index(9), None);
+    }
+
+    #[test]
+    fn track_actions_follow_the_current_view() {
+        let library = track_actions_for(View::Library, PlaylistPane::Tracks);
+        assert!(library.contains(&TrackAction::Play));
+        assert!(library.contains(&TrackAction::AddToPlaylist));
+        assert!(!library.contains(&TrackAction::RemoveFromQueue));
+        assert!(!library.contains(&TrackAction::RemoveFromPlaylist));
+
+        let queue = track_actions_for(View::Queue, PlaylistPane::Tracks);
+        assert!(queue.contains(&TrackAction::RemoveFromQueue));
+        assert!(!queue.contains(&TrackAction::RemoveFromPlaylist));
+
+        let playlist = track_actions_for(View::Playlists, PlaylistPane::Tracks);
+        assert!(playlist.contains(&TrackAction::RemoveFromPlaylist));
+        assert!(!playlist.contains(&TrackAction::RemoveFromQueue));
+
+        let playlist_list = track_actions_for(View::Playlists, PlaylistPane::List);
+        assert!(!playlist_list.contains(&TrackAction::RemoveFromPlaylist));
+    }
+
+    #[test]
+    fn fuzzy_score_matches_subsequences_and_rejects_missing_characters() {
+        assert!(fuzzy_score("q", "Queue").is_some());
+        assert!(fuzzy_score("fy", "For You").is_some());
+        assert!(fuzzy_score("mix", "My Mix").is_some());
+        assert!(fuzzy_score("zz", "Queue").is_none());
+        assert!(fuzzy_score("for", "For You").unwrap() > fuzzy_score("you", "For You").unwrap());
     }
 }

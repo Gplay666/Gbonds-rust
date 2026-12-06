@@ -20,6 +20,7 @@ pub struct AppPaths {
     pub library: PathBuf,
     pub folders: PathBuf,
     pub playlists: PathBuf,
+    pub settings: PathBuf,
     pub analysis_log: PathBuf,
     pub analysis_state: PathBuf,
 }
@@ -30,8 +31,7 @@ impl AppPaths {
         let data_dir = match explicit {
             Some(path) => PathBuf::from(path),
             None => {
-                let base = absolute_env_path("XDG_DATA_HOME")
-                    .unwrap_or_else(|| home_dir().join(".local/share"));
+                let base = default_data_base();
                 let data_dir = base.join(APP_DIR_NAME);
                 migrate_legacy_cache(&data_dir, &base.join(LEGACY_APP_DIR_NAME));
                 data_dir
@@ -65,6 +65,11 @@ impl AppPaths {
             "TUI_MUSIC_PLAYLISTS",
             data_dir.join("playlists.json"),
         );
+        let settings = explicit(
+            "GBONDS_SETTINGS",
+            "TUI_MUSIC_SETTINGS",
+            data_dir.join("settings.json"),
+        );
         let analysis_log = explicit("GBONDS_LOG", "TUI_MUSIC_LOG", data_dir.join("analysis.log"));
         let analysis_state = explicit(
             "GBONDS_ANALYSIS_STATE",
@@ -77,6 +82,7 @@ impl AppPaths {
             library,
             folders,
             playlists,
+            settings,
             analysis_log,
             analysis_state,
         }
@@ -101,6 +107,16 @@ fn migrate_legacy_cache(data_dir: &Path, legacy_dir: &Path) {
     }
 }
 
+#[cfg(windows)]
+fn default_data_base() -> PathBuf {
+    absolute_env_path("APPDATA").unwrap_or_else(|| home_dir().join("AppData").join("Roaming"))
+}
+
+#[cfg(not(windows))]
+fn default_data_base() -> PathBuf {
+    absolute_env_path("XDG_DATA_HOME").unwrap_or_else(|| home_dir().join(".local/share"))
+}
+
 pub fn home_dir() -> PathBuf {
     env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
@@ -121,6 +137,9 @@ pub fn expand_user(path: impl AsRef<Path>) -> PathBuf {
         return home_dir();
     }
     if let Some(rest) = text.strip_prefix("~/") {
+        return home_dir().join(rest);
+    }
+    if let Some(rest) = text.strip_prefix("~\\") {
         return home_dir().join(rest);
     }
     if text.starts_with("~") {
