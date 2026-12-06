@@ -43,13 +43,13 @@ cargo install --path . --locked
 Cargo puts the binary in `~/.cargo/bin`.
 
 Linux is tested. macOS uses the same Unix socket transport. Windows playback
-uses overlapped named-pipe IPC and keeps its cache in `%APPDATA%\gbonds`. The
-installer, bundled tools, scanning, and playback have been exercised under Wine;
-please report anything that still misbehaves on physical Windows hardware. Set
-`GBONDS_PLAYER_LOG=1` to write a playback/MPV diagnostic log to
-`%TEMP%\gbonds-player.log`. The live equalizer uses PulseAudio or PipeWire, so
-on Windows and stock macOS it stays at the quiet baseline until a native
-loopback source is added.
+uses overlapped named-pipe IPC, a kill-on-close Job Object so mpv always stops
+with the player, and keeps its cache in `%APPDATA%\gbonds`. The installer,
+bundled tools, scanning, playback, and the WASAPI loopback equalizer have been
+exercised under Wine and cross-compiled for Windows; please report anything
+that still misbehaves on physical Windows hardware. Set
+`GBONDS_PLAYER_LOG=1` to write playback/MPV and WASAPI diagnostics to
+`%TEMP%\gbonds-player.log` and `%TEMP%\gbonds-spectrum.log`.
 
 On Windows, run `gbonds-<version>-setup.exe` on 64-bit Windows 10 or 11. The
 installer is per-user and does not need administrator rights. It bundles mpv,
@@ -117,7 +117,7 @@ GBONDS_BACKGROUND      force dark or light detection
 GBONDS_COVER           static, spin, or disc
 GBONDS_COVER_RENDER    ascii, pixel, or hd
 GBONDS_MPV_AO          mpv audio output (null for silence)
-GBONDS_PLAYER_LOG      playback diagnostics; 1 writes %TEMP%\gbonds-player.log
+GBONDS_PLAYER_LOG      playback and WASAPI diagnostics; 1 writes %TEMP%\gbonds-*.log
 GBONDS_EQ_DEVICE       equalizer monitor on PulseAudio/PipeWire (default: @DEFAULT_MONITOR@)
 GBONDS_BACKEND         null disables playback
 GBONDS_WATCH_INTERVAL  watcher poll interval in seconds
@@ -197,11 +197,11 @@ only when the selection reaches an edge.
 ## Album art
 
 The details pane shows cover art above the track title when the terminal is at
-least 120 columns wide. It follows the playing track; when playback is stopped
+least 100 columns wide. It follows the playing track; when playback is stopped
 it falls back to the selection. Art comes from the track's embedded picture
 first, then from `cover`, `folder`, `front`, or `album` image files next to the
-track. On shorter windows the art shrinks or hides so the metadata stays
-visible.
+track. On shorter windows the art shrinks, and the three analysis meters yield
+their rows to the art while the rest of the metadata stays visible.
 
 `v` cycles static, spin, and disc motion. `V` cycles ASCII, half-block pixel,
 and HD rendering. `:cover MODE` sets one directly, and `GBONDS_COVER` plus
@@ -211,13 +211,15 @@ graphics and falls back to half blocks when the terminal does not support them.
 Covers are decoded on a background thread and kept in memory. No image files
 are written to the cache.
 
-A compact equalizer sits at the bottom of the details pane. It reads the live
-playback signal from the PulseAudio or PipeWire monitor source, the same
-signal cava uses, and draws real spectrum bars with the active theme colors.
-It animates during playback and returns to a quiet baseline when playback
-pauses or stops. Set `GBONDS_EQ_DEVICE` to capture a different monitor. This
-requires `parec` from the PulseAudio utilities. The metadata and meters keep
-their space; the equalizer hides on windows that are too short.
+A compact equalizer sits at the bottom of the details pane. On Linux it reads
+the live playback signal from the PulseAudio or PipeWire monitor source; on
+Windows it captures the default playback device with a WASAPI loopback stream.
+Both are the same signal cava visualizes. The bars use the active theme colors,
+animate during playback, and return to a quiet baseline when playback pauses or
+stops. Set `GBONDS_EQ_DEVICE` to capture a different PulseAudio/PipeWire
+monitor; on Linux this requires `parec` from the PulseAudio utilities. The
+metadata and meters keep their space; the equalizer hides on windows that are
+too short.
 
 ## Settings
 

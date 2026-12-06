@@ -29,7 +29,9 @@ use crate::util::truncate_chars;
 
 const SIDEBAR_WIDTH: u16 = 24;
 const CONTEXT_WIDTH: u16 = 34;
-const CONTEXT_MIN_WIDTH: u16 = 120;
+const CONTEXT_MIN_WIDTH: u16 = 100;
+/// Below this the art is too small to read, so metadata keeps the space.
+const COVER_MIN_HEIGHT: u16 = 4;
 const PLAYLIST_MIN_SPLIT: u16 = 78;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -953,30 +955,58 @@ fn draw_context(frame: &mut Frame, app: &mut App, library: &Library, area: Rect)
 
     if let Some(track) = target {
         let playing = playing.as_deref() == Some(track.id.as_str());
-        let lines = track_detail_lines(&theme, track, playing);
-        let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
-        let detail_rows = paragraph.line_count(inner.width.max(1)) as u16;
-        let eq_height = if inner.width >= 16 {
-            if inner.height >= detail_rows.saturating_add(5) {
-                4
-            } else if inner.height >= detail_rows.saturating_add(3) {
-                3
+        let count_rows = |lines: &[Line<'static>]| {
+            Paragraph::new(Text::from(lines.to_vec()))
+                .wrap(Wrap { trim: false })
+                .line_count(inner.width.max(1)) as u16
+        };
+        let equalizer_height = |detail_rows: u16| {
+            if inner.width >= 16 {
+                if inner.height >= detail_rows.saturating_add(5) {
+                    4
+                } else if inner.height >= detail_rows.saturating_add(3) {
+                    3
+                } else {
+                    0
+                }
             } else {
                 0
             }
-        } else {
-            0
         };
+        // Full metadata first. On short windows the meter rows and blank
+        // spacing give way to the album art, but only when that is what makes
+        // the art fit: on tall windows every metadata row stays visible.
+        let full_lines = track_detail_lines(&theme, track, playing, false);
+        let full_rows = count_rows(&full_lines);
+        let full_eq = equalizer_height(full_rows);
+        let mut lines = full_lines;
+        let mut detail_rows = full_rows;
+        let mut eq_height = full_eq;
+        let cover_budget = |rows: u16, equalizer: u16| {
+            inner
+                .height
+                .saturating_sub(equalizer)
+                .saturating_sub(rows.saturating_add(1))
+                .min(14)
+        };
+        if cover_budget(full_rows, full_eq) < COVER_MIN_HEIGHT {
+            let compact_lines = track_detail_lines(&theme, track, playing, true);
+            let compact_rows = count_rows(&compact_lines);
+            let compact_eq = equalizer_height(compact_rows);
+            if cover_budget(compact_rows, compact_eq) > cover_budget(full_rows, full_eq) {
+                lines = compact_lines;
+                detail_rows = compact_rows;
+                eq_height = compact_eq;
+            }
+        }
         let content_bottom = inner.bottom().saturating_sub(eq_height);
         let content_height = content_bottom.saturating_sub(inner.y);
         let mut details_y = inner.y;
         if inner.height >= 16 && inner.width >= 12 && detail_rows < content_height {
             // Keep every metadata row visible: the art yields space instead
             // of clipping the meters on short windows.
-            let max_height = content_height
-                .saturating_sub(detail_rows.saturating_add(1))
-                .min(14);
-            if max_height >= 5 {
+            let max_height = cover_budget(detail_rows, eq_height);
+            if max_height >= COVER_MIN_HEIGHT {
                 let cover_height = max_height.min(inner.width / 2);
                 let cover_width = (cover_height * 2).min(inner.width);
                 let cover_area = Rect::new(
@@ -995,6 +1025,7 @@ fn draw_context(frame: &mut Frame, app: &mut App, library: &Library, area: Rect)
             inner.width,
             content_bottom.saturating_sub(details_y),
         );
+        let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
         frame.render_widget(paragraph, details_area);
         if eq_height > 0 {
             let gap = eq_height.saturating_sub(3);
@@ -1077,7 +1108,12 @@ fn draw_context(frame: &mut Frame, app: &mut App, library: &Library, area: Rect)
     }
 }
 
-fn track_detail_lines(theme: &Theme, track: &Track, playing: bool) -> Vec<Line<'static>> {
+fn track_detail_lines(
+    theme: &Theme,
+    track: &Track,
+    playing: bool,
+    compact: bool,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     lines.push(Line::from(Span::styled(
         if playing { "NOW PLAYING" } else { "SELECTED" },
@@ -1093,7 +1129,9 @@ fn track_detail_lines(theme: &Theme, track: &Track, playing: bool) -> Vec<Line<'
             Style::new().fg(theme.accent),
         )));
     }
-    lines.push(Line::from(""));
+    if !compact {
+        lines.push(Line::from(""));
+    }
     let (filled, empty) = stars(track.rating);
     lines.push(Line::from(vec![
         Span::styled(filled, Style::new().fg(theme.warn)),
@@ -1140,10 +1178,12 @@ fn track_detail_lines(theme: &Theme, track: &Track, playing: bool) -> Vec<Line<'
     let dance = track.analysis_f64("danceability");
     let valence = track.analysis_f64("valence");
     if energy > 0.0 || dance > 0.0 || valence > 0.0 {
-        lines.push(Line::from(""));
-        lines.push(meter_line(theme, "Energy", energy));
-        lines.push(meter_line(theme, "Dance", dance));
-        lines.push(meter_line(theme, "Valence", valence));
+        if !compact {
+            lines.push(Line::from(""));
+            lines.push(meter_line(theme, "Energy", energy));
+            lines.push(meter_line(theme, "Dance", dance));
+            lines.push(meter_line(theme, "Valence", valence));
+        }
     }
     lines
 }

@@ -206,16 +206,32 @@ pub fn path_is_within(path: impl AsRef<Path>, root: impl AsRef<Path>) -> bool {
     candidate.starts_with(root)
 }
 
+/// Windows canonical paths carry a `\\?\` verbatim prefix. Stored paths keep
+/// it for long-path support, but it should never reach the interface.
+fn display_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return std::borrow::Cow::Owned(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 pub fn display_folder(path: &str) -> String {
-    let home = home_dir();
-    let home = home.to_string_lossy();
-    if path == home {
+    let path = display_path(path);
+    let home = home_dir().to_string_lossy().into_owned();
+    let home = display_path(&home);
+    if path.as_ref() == home.as_ref() {
         return "~".to_string();
     }
-    if let Some(rest) = path.strip_prefix(&format!("{home}/")) {
-        return format!("~/{rest}");
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    for separator in separators {
+        if let Some(rest) = path.strip_prefix(&format!("{home}{separator}")) {
+            return format!("~{separator}{rest}");
+        }
     }
-    path.to_string()
+    path.into_owned()
 }
 
 pub fn format_time(seconds: f64) -> String {
@@ -295,6 +311,16 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn verbatim_paths_are_shown_without_prefix() {
+        assert_eq!(display_path(r"\\?\C:\Music\Album"), r"C:\Music\Album");
+        assert_eq!(
+            display_path(r"\\?\UNC\server\share\Album"),
+            r"\\server\share\Album"
+        );
+        assert_eq!(display_path("/music/Album"), "/music/Album");
     }
 
     #[test]

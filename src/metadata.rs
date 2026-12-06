@@ -129,13 +129,17 @@ fn strip_track_prefix(stem: &str) -> &str {
 
 fn filename_parts(filename: &str) -> (String, String) {
     let path = Path::new(filename);
-    let extension = get_extension(path);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| filename.to_string());
+    let name_path = Path::new(&name);
+    let extension = get_extension(name_path);
     let stem = if extension.is_empty() {
-        filename
+        name.as_str()
     } else {
-        filename
-            .strip_suffix(&extension)
-            .unwrap_or(filename)
+        name.strip_suffix(&extension)
+            .unwrap_or(name.as_str())
             .trim_end_matches('.')
     };
     let stem = strip_track_prefix(stem);
@@ -255,4 +259,23 @@ pub fn probe_metadata(path: &Path) -> Result<AudioMeta, String> {
         probe_file(path).ok_or_else(|| format!("Cannot probe audio file: {}", path.display()))?;
     extract_metadata(&probe, &path.to_string_lossy())
         .ok_or_else(|| format!("No audio stream in {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untagged_track_uses_file_name_not_its_directory() {
+        let probe = serde_json::json!({
+            "streams": [{"codec_type": "audio"}],
+            "format": {"duration": "12.5"}
+        });
+        let meta =
+            extract_metadata(&probe, "/tmp/music/Album/01 Blue Tone.flac").expect("metadata");
+        assert_eq!(meta.title, "01 Blue Tone");
+        assert_eq!(meta.artist, "Unknown");
+        assert_eq!(meta.album, "Unknown");
+        assert_eq!(meta.duration, 13);
+    }
 }

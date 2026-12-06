@@ -174,6 +174,11 @@ struct MpvBackend {
     ipc_path: Option<PathBuf>,
     observed: Arc<RwLock<BackendState>>,
     started: bool,
+    /// Windows kills every process in this job when the job handle closes. The
+    /// handle is owned by gbonds, so closing the console window, killing the
+    /// process, or crashing closes the handle and stops mpv with it.
+    #[cfg(windows)]
+    job: Option<win_job::KillOnClose>,
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -414,6 +419,66 @@ mod win_pipe {
     }
 }
 
+/// A Win32 Job Object configured to terminate its processes when the handle
+/// closes. gbonds assigns mpv right after spawning it, so mpv cannot outlive
+/// the player even when the console window is closed abruptly and no Rust
+/// destructor runs.
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub struct KillOnClose {
+        handle: HANDLE,
+    }
+
+    // The job handle is only passed to kernel calls, which accept it from any
+    // thread. mpv is assigned once from the backend thread.
+    unsafe impl Send for KillOnClose {}
+    unsafe impl Sync for KillOnClose {}
+
+    impl KillOnClose {
+        pub fn new() -> Option<Self> {
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let mut info = unsafe { std::mem::zeroed::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let configured = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if configured == 0 {
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            Some(Self { handle })
+        }
+
+        pub fn assign(&self, process: &impl AsRawHandle) -> bool {
+            unsafe { AssignProcessToJobObject(self.handle, process.as_raw_handle() as HANDLE) != 0 }
+        }
+    }
+
+    impl Drop for KillOnClose {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
+
 /// mpv JSON IPC over a platform transport: a Unix socket on Unix and a named
 /// pipe on Windows. mpv pushes observed properties as events, so the UI reads
 /// a cached snapshot instead of polling. Writes are queued to a dedicated
@@ -582,6 +647,7 @@ fn observe_property(state: &Arc<RwLock<BackendState>>, message: &Value) {
     };
     match name {
         "idle-active" => {
+            player_log(format!("idle-active {data}"));
             if data.as_bool().unwrap_or(false) {
                 state.state = "stopped".to_string();
                 state.position = 0.0;
@@ -591,6 +657,7 @@ fn observe_property(state: &Arc<RwLock<BackendState>>, message: &Value) {
             }
         }
         "pause" => {
+            player_log(format!("pause {data}"));
             if data.as_bool().unwrap_or(false) {
                 state.state = "paused".to_string();
             } else if state.state != "stopped" {
@@ -624,6 +691,8 @@ impl MpvBackend {
                 ..Default::default()
             })),
             started: false,
+            #[cfg(windows)]
+            job: None,
         }
     }
 
@@ -717,6 +786,11 @@ impl Backend for MpvBackend {
             ipc_path.display()
         ));
 
+        #[cfg(windows)]
+        {
+            self.job = win_job::KillOnClose::new();
+        }
+
         let mut command = Command::new(mpv);
         command.args([
             "--no-video",
@@ -740,6 +814,14 @@ impl Backend for MpvBackend {
             .spawn()
             .map_err(|error| PlayerError(format!("Cannot start mpv: {error}")))?;
         player_log(format!("mpv started (pid {})", child.id()));
+        #[cfg(windows)]
+        {
+            match self.job.as_ref() {
+                Some(job) if job.assign(&child) => player_log("mpv assigned to kill-on-close job"),
+                Some(_) => player_log("could not assign mpv to the kill-on-close job"),
+                None => player_log("could not create the mpv kill-on-close job"),
+            }
+        }
         self.process = Some(child);
         self.ipc_path = Some(ipc_path.clone());
         if let Ok(mut observed) = self.observed.write() {
@@ -903,6 +985,12 @@ impl Backend for MpvBackend {
         self.process = None;
         if let Some(path) = self.ipc_path.take() {
             remove_ipc_path(&path);
+        }
+        #[cfg(windows)]
+        {
+            // Dropping the handle also terminates any process still assigned
+            // to the job, which is the last line of defence against orphans.
+            self.job = None;
         }
     }
 }

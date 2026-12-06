@@ -17,7 +17,12 @@ The setup executable includes:
 - uninstaller registered in Settings > Apps
 
 Gbonds puts its own directory first in `PATH` at startup, so the bundled tools
-work without changing the system `PATH`.
+work without changing the system `PATH`. Playback runs in the bundled `mpv.exe`
+inside a Windows Job Object configured to kill on close, so closing the player,
+the terminal tab, or the console window also stops playback.
+
+The equalizer captures the default playback device through a WASAPI loopback
+stream. No audio driver, virtual cable, or PulseAudio installation is needed.
 
 ## Version handling
 

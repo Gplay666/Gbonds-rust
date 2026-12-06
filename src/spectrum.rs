@@ -1,19 +1,22 @@
 //! Live playback spectrum for the details equalizer.
 //!
 //! mpv does not expose a spectrum property, so gbonds taps the system monitor
-//! source with `parec` and runs an FFT over the PCM stream. That is the same
-//! signal cava visualizes and it follows volume, effects and silence.
-//!
-//! Capture is currently Unix/PulseAudio only. On Windows the analyzer still
-//! works, but the equalizer stays at its quiet baseline until a WASAPI
-//! loopback source is plugged into `Capture`.
+//! source with `parec` on Unix and with a WASAPI loopback stream on Windows,
+//! then runs an FFT over the PCM stream. That is the same signal cava
+//! visualizes and it follows volume, effects and silence.
 
 use std::f32::consts::PI;
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
+#[cfg(windows)]
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustfft::num_complex::Complex;
@@ -24,12 +27,13 @@ pub const BANDS: usize = 12;
 const FFT_SIZE: usize = 2048;
 const SAMPLE_RATE: f32 = 48_000.0;
 const CAPTURE_RATE: u32 = 48_000;
+#[cfg(unix)]
 const CAPTURE_LATENCY_MS: u32 = 40;
 const CHANNELS: usize = 2;
 const SAMPLE_BYTES: usize = 4;
 const FRAME_BYTES: usize = CHANNELS * SAMPLE_BYTES;
 const CHUNK_QUEUE: usize = 64;
-const CAPTURE_AVAILABLE: bool = cfg!(unix);
+const CAPTURE_AVAILABLE: bool = cfg!(any(unix, windows));
 const STALE_AFTER: Duration = Duration::from_millis(250);
 const RETRY_AFTER: Duration = Duration::from_secs(8);
 const MIN_HZ: f32 = 38.0;
@@ -229,12 +233,33 @@ impl Drop for Spectrum {
 }
 
 struct Capture {
-    child: Child,
     receiver: Receiver<Vec<f32>>,
+    #[cfg(unix)]
+    child: Child,
+    #[cfg(windows)]
+    stop: Arc<AtomicBool>,
+    #[cfg(windows)]
+    join: Option<JoinHandle<()>>,
 }
 
 impl Capture {
     fn start() -> Option<Self> {
+        #[cfg(unix)]
+        {
+            Self::start_pulse()
+        }
+        #[cfg(windows)]
+        {
+            Self::start_wasapi()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+
+    #[cfg(unix)]
+    fn start_pulse() -> Option<Self> {
         let device = std::env::var("GBONDS_EQ_DEVICE")
             .ok()
             .map(|value| value.trim().to_string())
@@ -263,8 +288,28 @@ impl Capture {
         }
         Some(Self { child, receiver })
     }
+
+    /// Captures the default render endpoint in WASAPI loopback mode. The
+    /// stream is auto-converted to stereo float32 at 48 kHz so the analyzer
+    /// sees the same format as the Unix `parec` path.
+    #[cfg(windows)]
+    fn start_wasapi() -> Option<Self> {
+        let (sender, receiver) = mpsc::sync_channel(CHUNK_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let join = thread::Builder::new()
+            .name("gbonds-spectrum".to_string())
+            .spawn(move || capture_wasapi(sender, thread_stop))
+            .ok()?;
+        Some(Self {
+            receiver,
+            stop,
+            join: Some(join),
+        })
+    }
 }
 
+#[cfg(unix)]
 impl Drop for Capture {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -272,6 +317,17 @@ impl Drop for Capture {
     }
 }
 
+#[cfg(windows)]
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(unix)]
 fn read_pcm(mut stdout: impl Read, sender: SyncSender<Vec<f32>>) {
     let mut buffer = [0u8; 8192];
     let mut carry: Vec<u8> = Vec::with_capacity(buffer.len() + FRAME_BYTES);
@@ -287,24 +343,147 @@ fn read_pcm(mut stdout: impl Read, sender: SyncSender<Vec<f32>>) {
             continue;
         }
         let usable = frames * FRAME_BYTES;
-        let mut samples = Vec::with_capacity(frames * CHANNELS);
-        for frame in carry[..usable].as_chunks::<FRAME_BYTES>().0 {
-            for channel in 0..CHANNELS {
-                let start = channel * SAMPLE_BYTES;
-                let value = f32::from_le_bytes([
-                    frame[start],
-                    frame[start + 1],
-                    frame[start + 2],
-                    frame[start + 3],
-                ]);
-                samples.push(if value.is_finite() { value } else { 0.0 });
-            }
-        }
+        let samples = decode_pcm(&carry[..usable]);
         carry.drain(..usable);
         if sender.try_send(samples).is_err() {
             break;
         }
     }
+}
+
+#[cfg(windows)]
+fn capture_wasapi(sender: SyncSender<Vec<f32>>, stop: Arc<AtomicBool>) {
+    use wasapi::{initialize_mta, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+
+    let _ = initialize_mta();
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let enumerator = DeviceEnumerator::new()?;
+        let device = enumerator.get_default_device(Direction::Render)?;
+        let mut audio_client = device.get_iaudioclient()?;
+        let format = WaveFormat::new(
+            32,
+            32,
+            SampleType::Float,
+            CAPTURE_RATE as usize,
+            CHANNELS,
+            None,
+        );
+        let (default_period, _minimum_period) = audio_client.get_device_period()?;
+        // Loopback streams do not reliably raise event handles on every
+        // Windows/device combination, so poll the capture buffer instead. The
+        // meter only runs during playback, where 10 ms polling is negligible.
+        let mode = StreamMode::PollingShared {
+            autoconvert: true,
+            buffer_duration_hns: default_period.max(1),
+        };
+        // The device is a render endpoint and the stream is a capture stream:
+        // that combination is what makes WASAPI open loopback.
+        audio_client.initialize_client(&format, Direction::Capture, mode, None)?;
+        let capture = audio_client.get_audiocaptureclient()?;
+        audio_client.start_stream()?;
+        spectrum_log("WASAPI loopback started");
+
+        let mut bytes = Vec::new();
+        let mut signal_seen = false;
+        let started = Instant::now();
+        let mut total_bytes = 0usize;
+        let mut reported = false;
+        while !stop.load(Ordering::Relaxed) {
+            let mut received = false;
+            loop {
+                match capture.get_next_packet_size()? {
+                    Some(frames) if frames > 0 => {
+                        bytes.resize(frames as usize * FRAME_BYTES, 0);
+                        let (read, _) = capture.read_from_device(&mut bytes)?;
+                        if read == 0 {
+                            break;
+                        }
+                        received = true;
+                        let usable = read as usize * FRAME_BYTES;
+                        total_bytes += usable;
+                        if !send_samples(&bytes[..usable], &sender, &mut signal_seen) {
+                            return Ok(());
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if !reported && started.elapsed() >= Duration::from_secs(2) {
+                spectrum_log(format!(
+                    "WASAPI loopback after 2s: {total_bytes} bytes, signal={signal_seen}"
+                ));
+                reported = true;
+            }
+            if !received {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = audio_client.stop_stream();
+        Ok(())
+    })();
+    if let Err(error) = result {
+        spectrum_log(format!("WASAPI loopback stopped: {error}"));
+    }
+}
+
+/// Converts interleaved little-endian float32 frames into planar-free samples
+/// expected by `Spectrum`. Keeps NaN/infinite values from poisoning the FFT.
+fn decode_pcm(bytes: &[u8]) -> Vec<f32> {
+    let frames = bytes.len() / FRAME_BYTES;
+    let mut samples = Vec::with_capacity(frames * CHANNELS);
+    for frame in bytes[..frames * FRAME_BYTES].as_chunks::<FRAME_BYTES>().0 {
+        for channel in 0..CHANNELS {
+            let start = channel * SAMPLE_BYTES;
+            let value = f32::from_le_bytes([
+                frame[start],
+                frame[start + 1],
+                frame[start + 2],
+                frame[start + 3],
+            ]);
+            samples.push(if value.is_finite() { value } else { 0.0 });
+        }
+    }
+    samples
+}
+
+/// Drops a chunk instead of ending capture when the UI briefly falls behind,
+/// because only the most recent audio matters for a live meter.
+#[cfg(windows)]
+fn send_samples(bytes: &[u8], sender: &SyncSender<Vec<f32>>, signal_seen: &mut bool) -> bool {
+    if bytes.len() < FRAME_BYTES {
+        return true;
+    }
+    let samples = decode_pcm(bytes);
+    if !*signal_seen && samples.iter().any(|sample| sample.abs() > 0.02) {
+        spectrum_log("WASAPI loopback signal detected");
+        *signal_seen = true;
+    }
+    match sender.try_send(samples) {
+        Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+#[cfg(windows)]
+fn spectrum_log(message: impl AsRef<str>) {
+    use std::io::Write;
+
+    let Ok(flag) = std::env::var("GBONDS_PLAYER_LOG") else {
+        return;
+    };
+    let path = if flag == "1" {
+        std::env::temp_dir().join("gbonds-spectrum.log")
+    } else {
+        std::path::PathBuf::from(flag).with_file_name("gbonds-spectrum.log")
+    };
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let _ = writeln!(file, "{}", message.as_ref());
 }
 
 fn band_ranges() -> [(usize, usize); BANDS] {
@@ -382,5 +561,15 @@ mod tests {
             spectrum.decay(0.05);
         }
         assert!(spectrum.bands.iter().all(|band| *band == 0.0));
+    }
+
+    #[test]
+    fn decodes_interleaved_float_frames() {
+        let frames = [0.5f32, -0.5, 0.25, -0.25, f32::NAN, 1.5];
+        let mut bytes = Vec::new();
+        for sample in frames {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        assert_eq!(decode_pcm(&bytes), vec![0.5, -0.5, 0.25, -0.25, 0.0, 1.5]);
     }
 }
