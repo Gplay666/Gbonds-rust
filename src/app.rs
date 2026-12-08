@@ -4,6 +4,7 @@
 //! happens on background threads; `App` only exchanges short messages with
 //! them and never blocks on ffmpeg or file scanning.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -14,7 +15,9 @@ use serde_json::Map;
 
 use crate::cover::{CoverAnimation, CoverRender, CoverState};
 use crate::model::{normalize_text, Library, Track};
-use crate::paths::{display_folder, format_time, path_is_within, AppPaths};
+use crate::paths::{
+    display_folder, expand_user, format_time, home_dir, lexical_absolute, path_is_within, AppPaths,
+};
 use crate::player::{Player, PlayerError};
 use crate::rng::Rng;
 use crate::similarity::{radio_track_ids, recommendations};
@@ -707,6 +710,30 @@ pub struct SettingsOverlay {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderFocus {
+    Path,
+    Tree,
+}
+
+pub struct FolderNode {
+    pub path: PathBuf,
+    pub depth: usize,
+    pub expanded: bool,
+    pub has_children: bool,
+}
+
+pub struct FolderBrowser {
+    pub input: PromptState,
+    pub focus: FolderFocus,
+    pub selected: usize,
+    pub visible: Vec<FolderNode>,
+    pub error: Option<String>,
+    roots: Vec<PathBuf>,
+    expanded: HashSet<PathBuf>,
+    children: HashMap<PathBuf, Vec<PathBuf>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsRow {
     Theme,
     FrameRate,
@@ -805,6 +832,7 @@ pub struct ConfirmOverlay {
 
 pub enum Overlay {
     Help(HelpOverlay),
+    FolderBrowser(Box<FolderBrowser>),
     Folders(FoldersOverlay),
     Settings(SettingsOverlay),
     Info(InfoOverlay),
@@ -814,6 +842,281 @@ pub enum Overlay {
     Leader,
     Track(TrackMenuOverlay),
     Jump(JumpOverlay),
+}
+
+fn browser_path(value: &str) -> PathBuf {
+    let expanded = expand_user(Path::new(value));
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        lexical_absolute(&expanded)
+    }
+}
+
+fn filesystem_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let home = home_dir();
+    if home.is_dir() {
+        roots.push(home);
+    }
+    #[cfg(windows)]
+    {
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        for (index, letter) in (b'A'..=b'Z').enumerate() {
+            if mask & (1u32 << index) != 0 {
+                let root = PathBuf::from(format!("{}:\\", letter as char));
+                if root.is_dir() && !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let root = PathBuf::from("/");
+        if root.is_dir() && !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    if roots.is_empty() {
+        roots.push(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    }
+    roots
+}
+
+impl FolderBrowser {
+    fn new() -> Self {
+        Self::with_roots(filesystem_roots())
+    }
+
+    fn with_roots(mut roots: Vec<PathBuf>) -> Self {
+        if roots.is_empty() {
+            roots.push(home_dir());
+        }
+        let start = roots[0].clone();
+        let mut browser = Self {
+            input: PromptState::new(PromptKind::AddFolder),
+            focus: FolderFocus::Tree,
+            selected: 0,
+            visible: Vec::new(),
+            error: None,
+            roots,
+            expanded: HashSet::new(),
+            children: HashMap::new(),
+        };
+        if browser.load_children(&start) {
+            browser.expanded.insert(start);
+        }
+        browser.rebuild();
+        browser.selected = 0;
+        browser.sync_input();
+        browser
+    }
+
+    fn load_children(&mut self, path: &Path) -> bool {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.error = Some(format!(
+                    "Cannot open {}: {error}",
+                    display_folder(&path.to_string_lossy())
+                ));
+                return false;
+            }
+        };
+        let mut children = Vec::new();
+        for entry in entries.flatten() {
+            let child = entry.path();
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            if hidden || !child.is_dir() {
+                continue;
+            }
+            children.push(child);
+        }
+        children.sort_by_key(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        });
+        self.children.insert(path.to_path_buf(), children);
+        true
+    }
+
+    fn rebuild(&mut self) {
+        let selected_path = self
+            .visible
+            .get(self.selected)
+            .map(|node| node.path.clone());
+        let roots = self.roots.clone();
+        let mut visible = Vec::new();
+        for root in &roots {
+            self.push_visible(root, 0, &mut visible);
+        }
+        self.visible = visible;
+        if let Some(path) = selected_path {
+            if let Some(index) = self.visible.iter().position(|node| node.path == path) {
+                self.selected = index;
+            }
+        }
+        self.selected = self.selected.min(self.visible.len().saturating_sub(1));
+    }
+
+    fn push_visible(&self, path: &Path, depth: usize, visible: &mut Vec<FolderNode>) {
+        let expanded = self.expanded.contains(path);
+        let has_children = self
+            .children
+            .get(path)
+            .map(|children| !children.is_empty())
+            .unwrap_or(true);
+        visible.push(FolderNode {
+            path: path.to_path_buf(),
+            depth,
+            expanded,
+            has_children,
+        });
+        if expanded {
+            if let Some(children) = self.children.get(path) {
+                for child in children {
+                    self.push_visible(child, depth + 1, visible);
+                }
+            }
+        }
+    }
+
+    fn sync_input(&mut self) {
+        let Some(path) = self.visible.get(self.selected) else {
+            return;
+        };
+        self.input.value = path.path.to_string_lossy().into_owned();
+        self.input.cursor = self.input.value.len();
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.visible.is_empty() {
+            return;
+        }
+        let target = (self.selected as isize + delta)
+            .clamp(0, self.visible.len().saturating_sub(1) as isize);
+        self.selected = target as usize;
+        self.sync_input();
+    }
+
+    fn select_index(&mut self, index: usize) {
+        self.selected = index.min(self.visible.len().saturating_sub(1));
+        self.sync_input();
+    }
+
+    fn select_path(&mut self, path: &Path) -> bool {
+        if let Some(index) = self.visible.iter().position(|node| node.path == path) {
+            self.selected = index;
+            self.sync_input();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expand_selected(&mut self) {
+        let Some(path) = self
+            .visible
+            .get(self.selected)
+            .map(|node| node.path.clone())
+        else {
+            return;
+        };
+        self.error = None;
+        if self.expanded.contains(&path) {
+            if self
+                .visible
+                .get(self.selected)
+                .map(|node| node.has_children)
+                .unwrap_or(false)
+            {
+                self.move_selection(1);
+            }
+            return;
+        }
+        if self.load_children(&path) {
+            self.expanded.insert(path.clone());
+            self.rebuild();
+            self.select_path(&path);
+        }
+    }
+
+    fn collapse_selected(&mut self) {
+        let Some(path) = self
+            .visible
+            .get(self.selected)
+            .map(|node| node.path.clone())
+        else {
+            return;
+        };
+        self.error = None;
+        if self.expanded.remove(&path) {
+            self.rebuild();
+            self.select_path(&path);
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            if self.visible.iter().any(|node| node.path == parent) {
+                self.select_path(parent);
+            }
+        }
+    }
+
+    fn go_to_typed(&mut self) -> bool {
+        let raw = self.input.value.trim().to_string();
+        if raw.is_empty() {
+            self.error = Some("Type a path or choose a folder below.".to_string());
+            return false;
+        }
+        let path = browser_path(&raw);
+        if !path.is_dir() {
+            self.error = Some(format!(
+                "Folder not found: {}",
+                display_folder(&path.to_string_lossy())
+            ));
+            return false;
+        }
+        self.error = None;
+        let root = self
+            .roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .cloned();
+        let root = match root {
+            Some(root) => root,
+            None => {
+                self.roots.insert(0, path.clone());
+                path.clone()
+            }
+        };
+        if !self.load_children(&root) {
+            return false;
+        }
+        self.expanded.insert(root.clone());
+        let mut current = root.clone();
+        if let Ok(rest) = path.strip_prefix(&root) {
+            for component in rest.components() {
+                current.push(component);
+                if !current.is_dir() {
+                    self.error = Some(format!(
+                        "Folder not found: {}",
+                        display_folder(&current.to_string_lossy())
+                    ));
+                    return false;
+                }
+                if !self.children.contains_key(&current) && !self.load_children(&current) {
+                    return false;
+                }
+                self.expanded.insert(current.clone());
+            }
+        }
+        self.rebuild();
+        self.select_path(&path);
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1407,7 +1710,7 @@ impl App {
                     self.delete_playlist_prompt();
                 }
             }
-            KeyCode::Char('o') => self.start_prompt(PromptKind::AddFolder),
+            KeyCode::Char('o') => self.open_folder_browser(),
             KeyCode::Char('O') => self.open_folders(),
             KeyCode::Char('w') => self.toggle_watch(),
             KeyCode::Char('t') => self.cycle_theme(),
@@ -1823,6 +2126,11 @@ impl App {
                 self.library_state.query = prompt.value.clone();
                 self.library_state.invalidate();
             }
+            return;
+        }
+        if let Some(Overlay::FolderBrowser(state)) = self.overlay.as_mut() {
+            state.input.insert(text);
+            state.focus = FolderFocus::Path;
         }
     }
 
@@ -1947,6 +2255,45 @@ impl App {
 
     fn open_settings(&mut self) {
         self.overlay = Some(Overlay::Settings(SettingsOverlay { selected: 0 }));
+    }
+
+    fn open_folder_browser(&mut self) {
+        self.overlay = Some(Overlay::FolderBrowser(Box::new(FolderBrowser::new())));
+    }
+
+    fn add_browser_folder(&mut self, state: &mut FolderBrowser) -> bool {
+        let raw = state.input.value.trim();
+        let target = if raw.is_empty() {
+            match state.visible.get(state.selected) {
+                Some(node) => node.path.clone(),
+                None => {
+                    state.error = Some("Choose a folder first.".to_string());
+                    return false;
+                }
+            }
+        } else {
+            browser_path(raw)
+        };
+        if !target.is_dir() {
+            state.error = Some(format!(
+                "Folder not found: {}",
+                display_folder(&target.to_string_lossy())
+            ));
+            return false;
+        }
+        let target = target.to_string_lossy().into_owned();
+        match self.folders.add(&target) {
+            Ok(folder) => {
+                self.success(format!("Added folder {}", display_folder(&folder)));
+                self.sync_watch();
+                self.start_scan(false);
+                true
+            }
+            Err(error) => {
+                state.error = Some(error);
+                false
+            }
+        }
     }
 
     fn open_info(&mut self) {
@@ -2153,6 +2500,60 @@ impl App {
                 KeyCode::PageUp => state.offset = state.offset.saturating_sub(PAGE_STEP),
                 _ => {}
             },
+            Overlay::FolderBrowser(state) => {
+                let path_focus = state.focus == FolderFocus::Path;
+                match key.code {
+                    KeyCode::Esc => keep = false,
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        if path_focus {
+                            state.go_to_typed();
+                            state.focus = FolderFocus::Tree;
+                        } else {
+                            state.focus = FolderFocus::Path;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if self.add_browser_folder(state) {
+                            keep = false;
+                        }
+                    }
+                    _ if path_focus => match key.code {
+                        KeyCode::Backspace => state.input.backspace(),
+                        KeyCode::Delete => state.input.delete(),
+                        KeyCode::Left => state.input.left(),
+                        KeyCode::Right => state.input.right(),
+                        KeyCode::Home => state.input.home(),
+                        KeyCode::End => state.input.end(),
+                        KeyCode::Char('u') if control => state.input.clear_before_cursor(),
+                        KeyCode::Char('w') if control => state.input.delete_word(),
+                        KeyCode::Char('a') if control => state.input.home(),
+                        KeyCode::Char('e') if control => state.input.end(),
+                        KeyCode::Char(character) if !control && !alt => {
+                            state.input.insert(&character.to_string());
+                        }
+                        _ => {}
+                    },
+                    _ => match key.code {
+                        KeyCode::Char('j') | KeyCode::Down => state.move_selection(1),
+                        KeyCode::Char('k') | KeyCode::Up => state.move_selection(-1),
+                        KeyCode::Char('l') | KeyCode::Right => state.expand_selected(),
+                        KeyCode::Char('h') | KeyCode::Left => state.collapse_selected(),
+                        KeyCode::Char('g') | KeyCode::Home => state.select_index(0),
+                        KeyCode::Char('G') | KeyCode::End => {
+                            let last = state.visible.len().saturating_sub(1);
+                            state.select_index(last);
+                        }
+                        KeyCode::PageDown => state.move_selection(PAGE_STEP as isize),
+                        KeyCode::PageUp => state.move_selection(-(PAGE_STEP as isize)),
+                        KeyCode::Char('d') if control => state.move_selection(PAGE_STEP as isize),
+                        KeyCode::Char('u') if control => {
+                            state.move_selection(-(PAGE_STEP as isize))
+                        }
+                        KeyCode::Char('i') | KeyCode::Char('/') => state.focus = FolderFocus::Path,
+                        _ => {}
+                    },
+                }
+            }
             Overlay::Folders(state) => match key.code {
                 KeyCode::Esc => keep = false,
                 KeyCode::Char('j') | KeyCode::Down => {
@@ -2166,7 +2567,7 @@ impl App {
                     state.selected = self.folders.folders.len().saturating_sub(1);
                 }
                 KeyCode::Char('a') | KeyCode::Char('o') => {
-                    self.start_prompt(PromptKind::AddFolder);
+                    self.open_folder_browser();
                     keep = false;
                 }
                 KeyCode::Char('d') | KeyCode::Delete => {
@@ -2229,7 +2630,7 @@ impl App {
                         }
                     }
                     KeyCode::Char('a') | KeyCode::Char('o') if !control && !alt => {
-                        self.start_prompt(PromptKind::AddFolder);
+                        self.open_folder_browser();
                         keep = false;
                     }
                     KeyCode::Char('d') | KeyCode::Delete => {
@@ -3264,7 +3665,7 @@ impl App {
             SettingsRow::CoverArt => self.cycle_cover_render(),
             SettingsRow::Watch => self.toggle_watch(),
             SettingsRow::AddFolder => {
-                self.start_prompt(PromptKind::AddFolder);
+                self.open_folder_browser();
                 return true;
             }
             SettingsRow::Rescan => {
@@ -3482,7 +3883,7 @@ impl App {
             "enqueue" | "queue-add" => self.enqueue_selected(),
             "add-folder" | "folder" => {
                 if rest.is_empty() {
-                    self.start_prompt(PromptKind::AddFolder);
+                    self.open_folder_browser();
                 } else {
                     match self.folders.add(rest) {
                         Ok(folder) => {
@@ -4182,5 +4583,43 @@ mod tests {
         assert!(fuzzy_score("mix", "My Mix").is_some());
         assert!(fuzzy_score("zz", "Queue").is_none());
         assert!(fuzzy_score("for", "For You").unwrap() > fuzzy_score("you", "For You").unwrap());
+    }
+
+    #[test]
+    fn folder_browser_navigates_the_tree_and_accepts_typed_paths() {
+        let base = std::env::temp_dir().join(format!("gbonds-browser-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Alpha/Beta")).unwrap();
+        fs::create_dir_all(base.join("Gamma")).unwrap();
+        fs::create_dir_all(base.join(".hidden")).unwrap();
+
+        let mut browser = FolderBrowser::with_roots(vec![base.clone()]);
+        assert_eq!(browser.visible[0].path, base);
+        assert_eq!(browser.input.value, base.to_string_lossy());
+        assert!(browser
+            .visible
+            .iter()
+            .all(|node| !node.path.ends_with(".hidden")));
+
+        browser.move_selection(1);
+        let alpha = base.join("Alpha");
+        assert_eq!(browser.visible[browser.selected].path, alpha);
+        assert_eq!(browser.input.value, alpha.to_string_lossy());
+
+        browser.expand_selected();
+        let beta = base.join("Alpha/Beta");
+        assert!(browser.visible.iter().any(|node| node.path == beta));
+
+        browser.input.value = beta.to_string_lossy().into_owned();
+        browser.input.cursor = browser.input.value.len();
+        assert!(browser.go_to_typed());
+        assert_eq!(browser.visible[browser.selected].path, beta);
+
+        browser.input.value = base.join("Missing").to_string_lossy().into_owned();
+        browser.input.cursor = browser.input.value.len();
+        assert!(!browser.go_to_typed());
+        assert!(browser.error.is_some());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

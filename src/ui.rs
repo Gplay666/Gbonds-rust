@@ -17,9 +17,9 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use crate::app::{
-    file_size_label, folder_track_count, track_path_label, App, Focus, JumpEntry, JumpOverlay,
-    Overlay, PlaylistPane, PromptKind, SettingsRow, StatusKind, TableHitbox, TrackAction,
-    TrackMenuOverlay, View,
+    file_size_label, folder_track_count, track_path_label, App, Focus, FolderBrowser, FolderFocus,
+    JumpEntry, JumpOverlay, Overlay, PlaylistPane, PromptKind, SettingsRow, StatusKind,
+    TableHitbox, TrackAction, TrackMenuOverlay, View,
 };
 use crate::model::{Analysis, Library, Track};
 use crate::paths::{display_folder, format_time};
@@ -1559,6 +1559,9 @@ fn draw_overlay(frame: &mut Frame, app: &App, area: Rect) {
                 " j/k scroll · Ctrl-d/u page · g/G top/bottom · Esc close ",
             );
         }
+        Some(Overlay::FolderBrowser(state)) => {
+            draw_folder_browser(frame, app, area, state);
+        }
         Some(Overlay::Folders(state)) => {
             let rect = list_popup(area, 70, app.folders.folders.len(), 52);
             draw_folders_overlay(frame, rect, app, state.selected);
@@ -1686,6 +1689,132 @@ fn draw_scroll(
     );
 }
 
+fn draw_folder_browser(frame: &mut Frame, app: &App, area: Rect, state: &FolderBrowser) {
+    let theme = app.theme;
+    let rect = popup(area, 78, 84);
+    frame.render_widget(Clear, rect);
+    let block = panel(&theme, " Add music folder ")
+        .title_bottom(Line::from(Span::styled(
+            " Tab path/tree · Enter add · j/k move · l/h open/close · Esc cancel ",
+            theme.muted(),
+        )))
+        .padding(ratatui::widgets::Padding::new(1, 1, 0, 0));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.width < 8 || inner.height < 3 {
+        return;
+    }
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .split(inner);
+
+    let path_focus = state.focus == FolderFocus::Path;
+    let label_style = if path_focus {
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+    } else {
+        theme.muted()
+    };
+    let budget = (chunks[0].width as usize).saturating_sub(7);
+    let before: Vec<char> = state.input.value[..state.input.cursor].chars().collect();
+    let after: Vec<char> = state.input.value[state.input.cursor..].chars().collect();
+    let total = before.len() + 1 + after.len();
+    let (before, after) = if total > budget {
+        let overflow = total - budget;
+        if before.len() > overflow {
+            (before[overflow..].to_vec(), after)
+        } else {
+            let skip = (overflow - before.len()).min(after.len());
+            (Vec::new(), after[skip..].to_vec())
+        }
+    } else {
+        (before, after)
+    };
+    let cursor = after.first().copied().unwrap_or(' ');
+    let rest: String = after.iter().skip(1).collect();
+    let before: String = before.into_iter().collect();
+    let cursor_style = if path_focus {
+        Style::new().fg(theme.text).add_modifier(Modifier::REVERSED)
+    } else {
+        Style::new().fg(theme.text)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" Path: ", label_style),
+            Span::raw(before),
+            Span::styled(cursor.to_string(), cursor_style),
+            Span::raw(rest),
+        ])),
+        chunks[0],
+    );
+
+    let status = if let Some(error) = state.error.as_deref() {
+        Line::from(Span::styled(
+            truncate_chars(error, chunks[1].width as usize),
+            theme.error(),
+        ))
+    } else if path_focus {
+        Line::from(Span::styled(
+            "Type a path, then Tab to show it in the tree or Enter to add it.",
+            theme.muted(),
+        ))
+    } else {
+        Line::from(Span::styled(
+            "Choose a folder, or press i to type a path.",
+            theme.muted(),
+        ))
+    };
+    frame.render_widget(Paragraph::new(status), chunks[1]);
+
+    let rows = chunks[2].height as usize;
+    let offset = state.selected.saturating_sub(rows.saturating_sub(1));
+    let mut lines: Vec<Line> = Vec::new();
+    for (index, node) in state.visible.iter().enumerate().skip(offset).take(rows) {
+        let indent = "  ".repeat(node.depth);
+        let marker = if node.has_children {
+            if node.expanded {
+                "▾ "
+            } else {
+                "▸ "
+            }
+        } else {
+            "  "
+        };
+        let name = if node.depth == 0 {
+            display_folder(&node.path.to_string_lossy())
+        } else {
+            node.path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| display_folder(&node.path.to_string_lossy()))
+        };
+        let available = (chunks[2].width as usize)
+            .saturating_sub(indent.chars().count() + marker.chars().count());
+        let style = if index == state.selected {
+            if path_focus {
+                theme.selection_inactive
+            } else {
+                theme.selection
+            }
+        } else {
+            Style::new().fg(theme.text)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{indent}{marker}{}", truncate_chars(&name, available)),
+            style,
+        )));
+    }
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No subfolders here.",
+            theme.muted(),
+        )));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), chunks[2]);
+}
+
 fn draw_folders_overlay(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
     let theme = app.theme;
     frame.render_widget(Clear, area);
@@ -1706,6 +1835,7 @@ fn draw_folders_overlay(frame: &mut Frame, area: Rect, app: &App, selected: usiz
             marker,
             Span::raw(display_folder(folder)),
             Span::styled(format!("  {count} tracks"), theme.muted()),
+            Span::styled("  d remove", theme.muted()),
         ])));
     }
     let title = format!(
@@ -1922,6 +2052,11 @@ fn settings_folder_line<'a>(
     } else {
         theme.muted()
     };
+    let delete_style = if selected {
+        theme.selection
+    } else {
+        Style::new().fg(theme.dim)
+    };
     Line::from(vec![
         Span::styled(format!("{marker} "), marker_style),
         Span::styled(
@@ -1929,6 +2064,7 @@ fn settings_folder_line<'a>(
             text_style,
         ),
         Span::styled(format!(" {count} tracks"), text_style),
+        Span::styled("  [d] remove", delete_style),
     ])
 }
 
@@ -2174,7 +2310,7 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
     section!("COVER ART");
     key!("v", "motion: static / spin / disc");
     key!("V", "art: ascii / pixel / hd");
-    key!("pane", "cover shows at 120 columns and wider");
+    key!("pane", "Details shows from 100 columns");
     key!("equalizer", "live playback spectrum in Details");
 
     section!("TRACK ACTIONS");
@@ -2225,7 +2361,12 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
     key!("S, :s, :settings", "open the settings menu");
     key!("h / l", "change the selected setting");
     key!("Enter", "run the selected setting");
-    key!("a / d", "add / remove a music folder");
+    key!(
+        "a in Settings",
+        "open the folder picker (type a path or browse)"
+    );
+    key!("d in Settings", "remove the selected folder from the cache");
+    key!("o / O", "add / manage music folders from any view");
     key!("5 10 20 30 60", "animation frame rate");
     key!(":fps [MODE]", "show or set the frame rate");
     key!("t", "cycle theme: auto / dark / light");

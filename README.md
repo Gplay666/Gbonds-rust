@@ -153,6 +153,7 @@ gg/G              top/bottom
 h/l, Tab          change pane
 1-4               switch view
 f                 jump to playing track
+o                 add a music folder (tree picker)
 Enter             track actions; opens a playlist
 Space             leader menu
 Space Space       fuzzy jump to a view or playlist
@@ -225,7 +226,16 @@ too short.
 
 Press `S`, `:s`, or `:settings` to open the settings menu. It changes the
 theme, cover motion and rendering, folder watching, and the animation frame
-rate. Music folders can be added, removed, or rescanned there.
+rate. Music folders can be added, removed, or rescanned there. Each folder row
+shows `[d] remove`: select the row and press `d` to remove the folder from the
+cache. The files on disk are never touched.
+
+Adding a folder (press `a` in Settings, or `o` from any view) opens a picker
+with a path field and a filesystem tree. Type a path and press `Tab` to show it
+in the tree, or press `Enter` to add the highlighted folder. `j`/`k` move,
+`l`/`h` expand and collapse, and `i` (or `/`) returns to the path field.
+Hidden folders are skipped. `~` expands to the home directory; on Windows the
+tree also lists the available drives.
 
 Frame-rate modes are `5`, `10`, `20`, `30`, and `60` fps. Lower modes redraw
 less often and also slow the cover rotation, so they use proportionally fewer
