@@ -1269,7 +1269,7 @@ impl App {
         } else if app.folders.folders.is_empty() {
             app.set_status(
                 StatusKind::Info,
-                "No music folders yet — press o to add one",
+                "No music folders yet — press A to add one",
             );
         }
 
@@ -1711,6 +1711,7 @@ impl App {
                 }
             }
             KeyCode::Char('o') => self.open_folder_browser(),
+            KeyCode::Char('A') => self.open_folder_browser(),
             KeyCode::Char('O') => self.open_folders(),
             KeyCode::Char('w') => self.toggle_watch(),
             KeyCode::Char('t') => self.cycle_theme(),
@@ -2566,7 +2567,7 @@ impl App {
                 KeyCode::Char('G') | KeyCode::End => {
                     state.selected = self.folders.folders.len().saturating_sub(1);
                 }
-                KeyCode::Char('a') | KeyCode::Char('o') => {
+                KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Char('o') => {
                     self.open_folder_browser();
                     keep = false;
                 }
@@ -2629,7 +2630,9 @@ impl App {
                             }
                         }
                     }
-                    KeyCode::Char('a') | KeyCode::Char('o') if !control && !alt => {
+                    KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Char('o')
+                        if !control && !alt =>
+                    {
                         self.open_folder_browser();
                         keep = false;
                     }
@@ -2872,7 +2875,7 @@ impl App {
 
     fn play_library_selection(&mut self) {
         let Some(id) = self.library_state.selected_id().map(ToString::to_string) else {
-            self.warn("The library is empty — press o to add a music folder");
+            self.warn("The library is empty — press A to add a music folder");
             return;
         };
         let ids = self.library_state.ids.clone();
@@ -3384,7 +3387,7 @@ impl App {
 
     fn start_scan_roots(&mut self, roots: Vec<String>, force_analysis: bool, prune: bool) {
         if roots.is_empty() {
-            self.warn("No music folders configured — press o to add one");
+            self.warn("No music folders configured — press A to add one");
             self.open_folders();
             return;
         }

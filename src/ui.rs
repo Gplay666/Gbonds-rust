@@ -421,7 +421,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     };
     let block = panel(&theme, " Browse ")
         .title_bottom(Line::from(Span::styled(
-            " o folder · O manage ",
+            " A folder · O manage ",
             theme.muted(),
         )))
         .padding(ratatui::widgets::Padding::new(1, 1, 0, 0));
@@ -449,10 +449,7 @@ fn draw_library(frame: &mut Frame, app: &mut App, library: &Library, area: Rect)
     }
     if total == 0 {
         let (headline, hint) = if query.is_empty() {
-            (
-                "No tracks yet",
-                "Press o to add a music folder, then :scan to import files",
-            )
+            ("No tracks yet", "Press A to add a music folder")
         } else {
             (
                 "Nothing matches this filter",
@@ -1084,7 +1081,7 @@ fn draw_context(frame: &mut Frame, app: &mut App, library: &Library, area: Rect)
                 theme.muted(),
             )));
             lines.push(Line::from(Span::styled(
-                "Press o to add music",
+                "Press A to add music",
                 theme.muted(),
             )));
         } else {
@@ -1861,7 +1858,7 @@ fn draw_folders_overlay(frame: &mut Frame, area: Rect, app: &App, selected: usiz
                 Line::from(Span::styled("No music folders connected", theme.strong())),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Press a to add a folder, or o from any view",
+                    "Press a (or A from any view) to add a folder",
                     theme.muted(),
                 )),
             ]))
@@ -2132,6 +2129,7 @@ fn leader_lines(theme: &Theme) -> Vec<Line<'static>> {
         menu_row(theme, "S", "settings", "t", "theme"),
         menu_row(theme, "Enter", "track actions", "i", "track info"),
         menu_row(theme, "q", "queue actions", "a", "playlists"),
+        menu_row(theme, "A", "add music folder", "O", "manage folders"),
         menu_row(theme, "v", "cover motion", "V", "cover art"),
         Line::from(Span::styled(
             "     qa add · qd remove · qc clear · qq open",
@@ -2343,7 +2341,8 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
     key!("R", "start radio from the selection");
     key!("D", "remove track from the cache");
     key!("i / I", "track details / analysis log");
-    key!("o / O", "add / manage music folders");
+    key!("A / o", "add a music folder (tree picker)");
+    key!("O", "manage music folders");
     key!("w", "toggle folder watching");
 
     section!("FOLDERS AND ANALYSIS");
@@ -2362,11 +2361,10 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
     key!("h / l", "change the selected setting");
     key!("Enter", "run the selected setting");
     key!(
-        "a in Settings",
+        "a / A in Settings",
         "open the folder picker (type a path or browse)"
     );
     key!("d in Settings", "remove the selected folder from the cache");
-    key!("o / O", "add / manage music folders from any view");
     key!("5 10 20 30 60", "animation frame rate");
     key!(":fps [MODE]", "show or set the frame rate");
     key!("t", "cycle theme: auto / dark / light");

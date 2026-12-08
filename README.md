@@ -71,9 +71,9 @@ To build the installer, see `installer/windows/README.md`.
 gbonds
 ```
 
-Press `o` to add a music folder. gbonds reads tags and filenames, builds the
-similarity graph, and analyzes tracks in the background. Press `?` to see all
-keys. Press `S` for settings: theme, frame rate, cover motion and rendering,
+Press `A` (or `o`) to add a music folder. gbonds reads tags and filenames,
+builds the similarity graph, and analyzes tracks in the background. Press `?`
+to see all keys. Press `S` for settings: theme, frame rate, cover motion and rendering,
 folder watching, and music folders. The theme follows the terminal background
 and can also be changed with `t` or `GBONDS_THEME`. Album art appears in the
 details pane on wide terminals; `v` changes its motion and `V` changes how it
@@ -153,7 +153,7 @@ gg/G              top/bottom
 h/l, Tab          change pane
 1-4               switch view
 f                 jump to playing track
-o                 add a music folder (tree picker)
+A / o             add a music folder (tree picker)
 Enter             track actions; opens a playlist
 Space             leader menu
 Space Space       fuzzy jump to a view or playlist
@@ -230,9 +230,9 @@ rate. Music folders can be added, removed, or rescanned there. Each folder row
 shows `[d] remove`: select the row and press `d` to remove the folder from the
 cache. The files on disk are never touched.
 
-Adding a folder (press `a` in Settings, or `o` from any view) opens a picker
-with a path field and a filesystem tree. Type a path and press `Tab` to show it
-in the tree, or press `Enter` to add the highlighted folder. `j`/`k` move,
+Adding a folder (press `a` or `A` in Settings, or `A`/`o` from any view)
+opens a picker with a path field and a filesystem tree. Type a path and press
+`Tab` to show it in the tree, or press `Enter` to add the highlighted folder. `j`/`k` move,
 `l`/`h` expand and collapse, and `i` (or `/`) returns to the path field.
 Hidden folders are skipped. `~` expands to the home directory; on Windows the
 tree also lists the available drives.
