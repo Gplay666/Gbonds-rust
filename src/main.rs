@@ -29,6 +29,7 @@ use crossterm::event::{
     Event,
 };
 use crossterm::execute;
+use crossterm::SynchronizedUpdate;
 
 use crate::app::{App, APP_NAME, APP_VERSION};
 use crate::paths::{display_folder, AppPaths};
@@ -511,7 +512,10 @@ fn run_tui(paths: AppPaths, theme: Option<ThemeMode>) -> anyhow::Result<()> {
                 }
             }
             app.tick();
-            terminal.draw(|frame| ui::draw(frame, &mut app))?;
+            // Present the whole frame atomically. Without this, sixel-based
+            // terminals (including Windows Terminal) can show the cover
+            // clearing between frames as flicker.
+            stdout().sync_update(|_| terminal.draw(|frame| ui::draw(frame, &mut app)))??;
             if app.should_quit {
                 break;
             }
