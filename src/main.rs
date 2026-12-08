@@ -2,6 +2,7 @@ mod analysis;
 mod app;
 mod cover;
 mod graph;
+mod logging;
 mod metadata;
 mod model;
 mod paths;
@@ -33,7 +34,7 @@ use crossterm::SynchronizedUpdate;
 
 use crate::app::{App, APP_NAME, APP_VERSION};
 use crate::paths::{display_folder, AppPaths};
-use crate::store::{FolderStore, PlaylistStore};
+use crate::store::{FolderStore, PlaylistStore, SettingsStore};
 use crate::theme::ThemeMode;
 use crate::worker::{WorkerCommand, WorkerHandle, WorkerMessage};
 
@@ -73,6 +74,9 @@ fn main() -> ExitCode {
     if let Some(library) = &cli.library {
         paths.library = library.clone();
     }
+    logging::init(&paths.log);
+    logging::install_panic_hook();
+    logging::info("app", format!("action {:?}", cli.action));
 
     match cli.action {
         Action::Help => {
@@ -382,14 +386,17 @@ fn run_scan(paths: &AppPaths, force_analysis: bool) -> ExitCode {
     }
     let library = Arc::new(RwLock::new(library));
     let mut worker = WorkerHandle::spawn(paths.clone(), Arc::clone(&library));
+    let settings = SettingsStore::load(paths.settings.clone());
     worker.send(WorkerCommand::SetWatch {
         enabled: false,
         roots: Vec::new(),
+        extra_formats: settings.extra_formats,
     });
     worker.send(WorkerCommand::Scan {
         roots: folders.folders.clone(),
         prune: true,
         force_analysis,
+        extra_formats: settings.extra_formats,
     });
 
     println!(
@@ -486,6 +493,7 @@ fn run_tui(paths: AppPaths, theme: Option<ThemeMode>) -> anyhow::Result<()> {
     let mut terminal = ratatui::try_init()?;
     let mut app = App::new(paths, theme);
     app.detect_cover_graphics();
+    app.announce_graphics();
     if let Err(error) = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture) {
         app.shutdown();
         ratatui::restore();

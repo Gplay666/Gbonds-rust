@@ -15,6 +15,7 @@ use crate::model::Library;
 use crate::paths::format_time;
 use crate::platform::find_in_path;
 use crate::rng::Rng;
+use crate::store::SessionState;
 
 /// Playback status does not need to be polled at the animation frame rate.
 /// Keeping this independent lets the UI run at 60 fps without flooding mpv.
@@ -810,6 +811,28 @@ impl Backend for MpvBackend {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // If gbonds dies without running its shutdown path (terminal closed,
+        // SIGKILL, panic), Linux should take mpv down with it instead of
+        // leaving an orphaned player in the background. Windows uses the
+        // kill-on-close job object above for the same guarantee.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent = std::process::id() as libc::pid_t;
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGHUP) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // The parent can die between fork and prctl; close that
+                    // race by checking the reparented pid immediately.
+                    if libc::getppid() != parent {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child = command
             .spawn()
             .map_err(|error| PlayerError(format!("Cannot start mpv: {error}")))?;
@@ -1151,6 +1174,8 @@ pub struct Player {
     state: String,
     position: f64,
     duration: f64,
+    resume_position: Option<f64>,
+    pending_seek: Option<f64>,
     started: bool,
     saw_playing: bool,
     idle_since: Option<Instant>,
@@ -1176,6 +1201,8 @@ impl Player {
             state: "stopped".to_string(),
             position: 0.0,
             duration: 0.0,
+            resume_position: None,
+            pending_seek: None,
             started: false,
             saw_playing: false,
             idle_since: None,
@@ -1251,18 +1278,112 @@ impl Player {
         self.ensure_started()?;
         self.backend.play(&path)?;
         self.state = "playing".to_string();
-        self.position = 0.0;
         self.duration = duration;
+        let resume = self.resume_position.take().unwrap_or(0.0);
+        if resume > 0.25 {
+            let target = if duration > 0.0 {
+                resume.min((duration - 0.25).max(0.0))
+            } else {
+                resume
+            };
+            // mpv rejects seek immediately after loadfile, before the file is
+            // ready. Keep the target here and apply it from `tick` once mpv
+            // reports a duration (meaning the file is loaded).
+            self.pending_seek = Some(target);
+            self.position = target;
+        } else {
+            self.pending_seek = None;
+            self.position = 0.0;
+        }
         self.saw_playing = false;
         self.idle_since = None;
         self.last_error = None;
         Ok(())
     }
 
+    /// Restore queue, modes and a paused position without starting mpv. The
+    /// first press of pause/resume loads the track at `position`; until then
+    /// the process stays absent and the UI can still show the last track.
+    pub fn restore_session(&mut self, session: &SessionState) {
+        self.queue = {
+            let library = self.library.read();
+            session
+                .queue
+                .iter()
+                .filter(|id| {
+                    library
+                        .as_ref()
+                        .ok()
+                        .and_then(|library| library.find(id))
+                        .map(|track| track.playable())
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        };
+        self.volume = session.volume.clamp(0, 100);
+        self.shuffle = session.shuffle;
+        self.repeat = match session.repeat.as_str() {
+            "all" | "one" => session.repeat.clone(),
+            _ => "off".to_string(),
+        };
+        self.started = false;
+        self.saw_playing = false;
+        self.idle_since = None;
+        self.last_error = None;
+        self.pending_seek = None;
+        self.queue_index = if self.queue.is_empty() {
+            -1
+        } else {
+            session.queue_index.clamp(0, self.queue.len() as i64 - 1)
+        };
+        self.current_id = session
+            .last_track
+            .clone()
+            .filter(|id| {
+                self.library
+                    .read()
+                    .map(|library| library.contains(id))
+                    .unwrap_or(false)
+            })
+            .or_else(|| self.queue.get(self.queue_index.max(0) as usize).cloned());
+        if let Some(id) = self.current_id.as_deref() {
+            if let Some(index) = self.queue.iter().position(|item| item == id) {
+                self.queue_index = index as i64;
+            } else {
+                self.queue.insert(0, id.to_string());
+                self.queue_index = 0;
+            }
+            let duration = self
+                .library
+                .read()
+                .ok()
+                .and_then(|library| library.find(id).map(|track| track.duration_seconds()))
+                .unwrap_or(0.0);
+            self.duration = duration;
+            let position = session.position.max(0.0);
+            self.position = if duration > 0.0 {
+                position.min((duration - 0.25).max(0.0))
+            } else {
+                position
+            };
+            self.resume_position = Some(self.position);
+            self.state = "paused".to_string();
+        } else {
+            self.queue_index = -1;
+            self.duration = 0.0;
+            self.position = 0.0;
+            self.resume_position = None;
+            self.state = "stopped".to_string();
+        }
+    }
+
     pub fn play_queue_index(&mut self, index: i64) -> Result<(), PlayerError> {
         if index < 0 || index as usize >= self.queue.len() {
             return Err(PlayerError("No such queue item.".to_string()));
         }
+        self.resume_position = None;
+        self.pending_seek = None;
         self.queue_index = index;
         self.current_id = self.queue.get(index as usize).cloned();
         self.play_current()
@@ -1270,6 +1391,8 @@ impl Player {
 
     pub fn set_queue(&mut self, ids: &[String], autoplay: bool) -> Result<(), PlayerError> {
         self.stop();
+        self.resume_position = None;
+        self.pending_seek = None;
         self.queue = ids.to_vec();
         self.queue_index = if autoplay && !ids.is_empty() { 0 } else { -1 };
         self.current_id = if autoplay { ids.first().cloned() } else { None };
@@ -1409,6 +1532,8 @@ impl Player {
         }
         self.state = "stopped".to_string();
         self.position = 0.0;
+        self.resume_position = None;
+        self.pending_seek = None;
         self.saw_playing = false;
         self.idle_since = None;
     }
@@ -1441,6 +1566,8 @@ impl Player {
     }
 
     pub fn next(&mut self) -> bool {
+        self.resume_position = None;
+        self.pending_seek = None;
         let Some(index) = self.next_index(false) else {
             self.stop();
             return false;
@@ -1460,6 +1587,8 @@ impl Player {
             let _ = self.seek_to(0.0);
             return true;
         }
+        self.resume_position = None;
+        self.pending_seek = None;
         if self.queue.is_empty() {
             return false;
         }
@@ -1483,6 +1612,8 @@ impl Player {
     fn after_end(&mut self) {
         self.saw_playing = false;
         self.idle_since = None;
+        self.resume_position = None;
+        self.pending_seek = None;
         if self.repeat == "one" && self.current_id.is_some() {
             if let Err(error) = self.play_current() {
                 self.last_error = Some(error.0);
@@ -1511,7 +1642,7 @@ impl Player {
             return;
         }
         self.last_poll = now;
-        let state = match self.backend.snapshot() {
+        let mut state = match self.backend.snapshot() {
             Ok(state) => state,
             Err(error) => {
                 self.last_error = Some(error.0);
@@ -1519,6 +1650,22 @@ impl Player {
                 return;
             }
         };
+        if let Some(target) = self.pending_seek {
+            if state.duration > 0.0 {
+                self.pending_seek = None;
+                match self.backend.seek(target) {
+                    Ok(()) => {
+                        player_log(format!("resume seek {target:.1}"));
+                        state.position = target;
+                    }
+                    Err(error) => self.last_error = Some(error.0),
+                }
+            } else {
+                // Keep the restored position visible while mpv loads. The
+                // seek is retried on the next poll.
+                state.position = target;
+            }
+        }
         if state.volume > 0 {
             self.volume = state.volume;
         }
@@ -1562,7 +1709,13 @@ impl Player {
             target = target.min((self.duration - 0.25).max(0.0));
         }
         if self.started {
-            self.backend.seek(target)?;
+            if self.pending_seek.is_some() {
+                self.pending_seek = Some(target);
+            } else {
+                self.backend.seek(target)?;
+            }
+        } else {
+            self.resume_position = Some(target);
         }
         self.position = target;
         Ok(())

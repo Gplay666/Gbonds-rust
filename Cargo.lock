@@ -554,12 +554,13 @@ dependencies = [
 
 [[package]]
 name = "gbonds"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",
  "crossterm",
  "image",
+ "libc",
  "lofty",
  "rand 0.9.5",
  "ratatui",

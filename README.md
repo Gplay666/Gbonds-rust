@@ -51,6 +51,9 @@ that still misbehaves on physical Windows hardware. Set
 `GBONDS_PLAYER_LOG=1` to write playback/MPV and WASAPI diagnostics to
 `%TEMP%\gbonds-player.log` and `%TEMP%\gbonds-spectrum.log`.
 
+mpv is tied to the player process: on Linux a parent-death signal stops it if
+gbonds is killed, and on Windows a kill-on-close Job Object does the same.
+
 On Windows, run `gbonds-<version>-setup.exe` on 64-bit Windows 10 or 11. The
 installer is per-user and does not need administrator rights. It bundles mpv,
 FFmpeg, and ffprobe, adds a Start Menu shortcut, offers a desktop shortcut, and
@@ -73,11 +76,25 @@ gbonds
 
 Press `A` (or `o`) to add a music folder. gbonds reads tags and filenames,
 builds the similarity graph, and analyzes tracks in the background. Press `?`
-to see all keys. Press `S` for settings: theme, frame rate, cover motion and rendering,
-folder watching, and music folders. The theme follows the terminal background
-and can also be changed with `t` or `GBONDS_THEME`. Album art appears in the
-details pane on wide terminals; `v` changes its motion and `V` changes how it
-is drawn.
+to see all keys. Press `S` for settings: theme, frame rate, cover motion and
+rendering, extra formats, folder watching, and music folders. The theme follows
+the terminal background and can also be changed with `t` or `GBONDS_THEME`.
+Album art appears in the details pane on wide terminals; `v` changes its motion
+and `V` changes how it is drawn.
+
+gbonds restores the previous session on launch: the last track, queue,
+position, volume, shuffle/repeat modes, cover motion and rendering, and the
+active view. Restored playback stays paused and does not start mpv until you
+press `c` (or `p` on the restored queue item). Turn on **Extra formats** in
+Settings to import mp4, mkv, webm, avi, mov and other containers when they
+contain an audio stream; ffprobe still checks every file, so videos without
+audio are skipped. Turning the option off and rescanning removes those tracks
+from the cache.
+
+When the terminal does not support Kitty, Sixel or iTerm2 graphics, gbonds
+shows a startup warning and falls back to the configured ASCII/pixel cover
+mode. HD support is detected automatically; there is no protocol setting to
+configure.
 
 ## Data
 
@@ -90,9 +107,17 @@ library.json          format: tui-music-library, version 1
 folders.json          format: tui-music-folders, version 1
 playlists.json        format: tui-music-playlists, version 1
 settings.json         format: tui-music-settings, version 1
+session.json          format: gbonds-session, version 1
 analysis_state.json   format: tui-music-analysis-state, version 1
 analysis.log
+gbonds.log
+backups/              one dated copy per day of each JSON file
 ```
+
+`gbonds.log` is plain text and records startup, commands, scans, playback
+errors and panics (including a backtrace). Both text logs rotate at 2 MB and
+keep three older copies. JSON stores are backed up once per day into
+`backups/`; the newest 14 dated copies of each file are kept.
 
 On the first launch with the default data directory, missing files are copied
 from `~/.local/share/tui-music-recomendator`. The Python cache is not changed.
@@ -110,8 +135,11 @@ GBONDS_LIBRARY         library.json path
 GBONDS_FOLDERS         folders.json path
 GBONDS_PLAYLISTS       playlists.json path
 GBONDS_SETTINGS        settings.json path
+GBONDS_SESSION         session.json path
 GBONDS_ANALYSIS_STATE  analysis_state.json path
 GBONDS_LOG             analysis.log path
+GBONDS_APP_LOG         gbonds.log path
+GBONDS_LOG_LEVEL       error, warn, info (default), or debug
 GBONDS_THEME           auto, dark, or light
 GBONDS_BACKGROUND      force dark or light detection
 GBONDS_COVER           static, spin, or disc
@@ -225,17 +253,19 @@ too short.
 ## Settings
 
 Press `S`, `:s`, or `:settings` to open the settings menu. It changes the
-theme, cover motion and rendering, folder watching, and the animation frame
-rate. Music folders can be added, removed, or rescanned there. Each folder row
+theme, cover motion and rendering, extra formats, folder watching, and the
+animation frame rate. Music folders can be added, removed, or rescanned there. Each folder row
 shows `[d] remove`: select the row and press `d` to remove the folder from the
 cache. The files on disk are never touched.
 
 Adding a folder (press `a` or `A` in Settings, or `A`/`o` from any view)
 opens a picker with a path field and a filesystem tree. Type a path and press
-`Tab` to show it in the tree, or press `Enter` to add the highlighted folder. `j`/`k` move,
-`l`/`h` expand and collapse, and `i` (or `/`) returns to the path field.
-Hidden folders are skipped. `~` expands to the home directory; on Windows the
-tree also lists the available drives.
+`Tab` to complete it against the folders on disk; a second `Tab` walks into the
+unique match or extends the common prefix. `Enter` adds the highlighted folder,
+`j`/`k` move, `l`/`h` expand and collapse, `i` (or `/`) returns to the path
+field, and `BackTab` leaves the path field for the tree. Hidden folders are
+skipped. `~` expands to the home directory; on Windows the tree also lists the
+available drives.
 
 Frame-rate modes are `5`, `10`, `20`, `30`, and `60` fps. Lower modes redraw
 less often and also slow the cover rotation, so they use proportionally fewer
@@ -247,6 +277,11 @@ single-key quit.
 
 Full key map: `?` in the app.
 
+All single-letter shortcuts also work with the Russian ЙЦУКЕН layout: the
+key's physical position is translated to the QWERTY shortcut. Text fields
+(search, commands, playlist names and the folder path) keep the characters you
+type.
+
 ## Commands
 
 Type `:` to open the command line. `Tab` completes commands.
@@ -254,6 +289,10 @@ Type `:` to open the command line. `Tab` completes commands.
 ```
 :scan, :rescan          import new or changed files
 :analyze, :analyze!     analyze missing tracks, re-analyze all
+:stop                   pause the running scan or analysis; when idle, stop playback
+:resume, :continue      continue a paused scan or paused playback
+:cancel                 abort the scan/analysis after the current file
+:formats on|off|toggle  play audio from mp4/mkv/webm and similar containers
 :s, :settings           open the settings menu
 :fps [MODE]             show or set 5, 10, 20, 30, or 60 fps
 :theme [MODE]           cycle or set auto/dark/light

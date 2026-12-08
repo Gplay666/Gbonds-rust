@@ -9,6 +9,14 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
     ".ape", ".alac",
 ];
 
+/// Containers that usually hold video but can also carry music. They are only
+/// considered when "additional formats" is enabled; ffprobe still has to find
+/// an audio stream before a file is imported.
+pub const EXTRA_FORMAT_EXTENSIONS: &[&str] = &[
+    ".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mov", ".wmv", ".flv", ".mpg", ".mpeg", ".m2ts",
+    ".mts", ".ts", ".3gp", ".ogv", ".vob", ".rm", ".rmvb",
+];
+
 #[derive(Clone, Debug)]
 pub struct AudioMeta {
     pub title: String,
@@ -104,13 +112,17 @@ fn get_extension(path: &Path) -> String {
     }
 }
 
-pub fn is_audio_candidate(path: &Path) -> bool {
+pub fn is_audio_candidate_with(path: &Path, extra_formats: bool) -> bool {
     let extension = get_extension(path);
-    AUDIO_EXTENSIONS.contains(&extension.as_str()) || extension.is_empty()
+    AUDIO_EXTENSIONS.contains(&extension.as_str())
+        || (extra_formats && EXTRA_FORMAT_EXTENSIONS.contains(&extension.as_str()))
+        || extension.is_empty()
 }
 
-pub fn has_audio_extension(path: &Path) -> bool {
-    AUDIO_EXTENSIONS.contains(&get_extension(path).as_str())
+pub fn has_audio_extension_with(path: &Path, extra_formats: bool) -> bool {
+    let extension = get_extension(path);
+    AUDIO_EXTENSIONS.contains(&extension.as_str())
+        || (extra_formats && EXTRA_FORMAT_EXTENSIONS.contains(&extension.as_str()))
 }
 
 fn strip_track_prefix(stem: &str) -> &str {
@@ -277,5 +289,21 @@ mod tests {
         assert_eq!(meta.artist, "Unknown");
         assert_eq!(meta.album, "Unknown");
         assert_eq!(meta.duration, 13);
+    }
+
+    #[test]
+    fn extra_formats_need_the_setting_but_always_need_an_audio_stream() {
+        let video = Path::new("clip.mp4");
+        assert!(!is_audio_candidate_with(video, false));
+        assert!(is_audio_candidate_with(video, true));
+        assert!(!has_audio_extension_with(video, false));
+        assert!(has_audio_extension_with(video, true));
+
+        let song = Path::new("song.flac");
+        assert!(is_audio_candidate_with(song, false));
+        assert!(has_audio_extension_with(song, false));
+
+        // Extension-less files stay candidates; ffprobe is the final judge.
+        assert!(is_audio_candidate_with(Path::new("README"), false));
     }
 }

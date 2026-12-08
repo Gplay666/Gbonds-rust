@@ -21,6 +21,8 @@ pub struct AppPaths {
     pub folders: PathBuf,
     pub playlists: PathBuf,
     pub settings: PathBuf,
+    pub session: PathBuf,
+    pub log: PathBuf,
     pub analysis_log: PathBuf,
     pub analysis_state: PathBuf,
 }
@@ -70,6 +72,16 @@ impl AppPaths {
             "TUI_MUSIC_SETTINGS",
             data_dir.join("settings.json"),
         );
+        let session = explicit(
+            "GBONDS_SESSION",
+            "TUI_MUSIC_SESSION",
+            data_dir.join("session.json"),
+        );
+        let log = explicit(
+            "GBONDS_APP_LOG",
+            "TUI_MUSIC_APP_LOG",
+            data_dir.join("gbonds.log"),
+        );
         let analysis_log = explicit("GBONDS_LOG", "TUI_MUSIC_LOG", data_dir.join("analysis.log"));
         let analysis_state = explicit(
             "GBONDS_ANALYSIS_STATE",
@@ -83,6 +95,8 @@ impl AppPaths {
             folders,
             playlists,
             settings,
+            session,
+            log,
             analysis_log,
             analysis_state,
         }

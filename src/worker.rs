@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::analysis::{analysis_version, analyze_file, apply_analysis, ANALYSIS_VERSION};
-use crate::metadata::{has_audio_extension, probe_metadata};
+use crate::metadata::{has_audio_extension_with, probe_metadata};
 use crate::model::{canonicalish_string, fingerprint, Library, Track};
 use crate::paths::{lexical_absolute, normalize_folder, path_is_within, AppPaths};
 use crate::similarity::build_similarity_graph;
 use crate::store::{log_scan_summary, save_library, Tracker};
-use crate::watcher::{collect_snapshot, diff, library_baseline, FileSignature};
+use crate::watcher::{collect_snapshot_with, diff, library_baseline, FileSignature};
 
 #[derive(Clone, Debug)]
 pub enum WorkerCommand {
@@ -22,10 +22,12 @@ pub enum WorkerCommand {
         roots: Vec<String>,
         prune: bool,
         force_analysis: bool,
+        extra_formats: bool,
     },
     SetWatch {
         enabled: bool,
         roots: Vec<String>,
+        extra_formats: bool,
     },
     Shutdown,
 }
@@ -54,6 +56,7 @@ pub struct ScanOutcome {
     pub updated: usize,
     pub analyzed: usize,
     pub failed: usize,
+    pub cancelled: bool,
     pub error: Option<String>,
 }
 
@@ -70,6 +73,8 @@ pub struct WorkerHandle {
     tx: Sender<WorkerCommand>,
     rx: Receiver<WorkerMessage>,
     cancel: Arc<AtomicBool>,
+    cancel_scan: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     done_rx: Receiver<()>,
     join: Option<JoinHandle<()>>,
 }
@@ -80,7 +85,11 @@ impl WorkerHandle {
         let (message_tx, rx) = channel();
         let (done_tx, done_rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_scan = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let cancel_thread = Arc::clone(&cancel);
+        let cancel_scan_thread = Arc::clone(&cancel_scan);
+        let paused_thread = Arc::clone(&paused);
         let join = thread::Builder::new()
             .name("gbonds-library".to_string())
             .spawn(move || {
@@ -90,6 +99,8 @@ impl WorkerHandle {
                     command_rx,
                     message_tx,
                     cancel_thread,
+                    cancel_scan_thread,
+                    paused_thread,
                     done_tx,
                 );
             })
@@ -98,6 +109,8 @@ impl WorkerHandle {
             tx,
             rx,
             cancel,
+            cancel_scan,
+            paused,
             done_rx,
             join,
         }
@@ -111,8 +124,27 @@ impl WorkerHandle {
         self.rx.try_iter().collect()
     }
 
+    /// Temporarily pauses file walking, tag reading and audio analysis. The
+    /// current ffprobe/ffmpeg call finishes first, then the worker sleeps here.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+
+    /// Aborts the current scan/analysis without shutting the worker thread
+    /// down. The pre-scan library is restored, so no partial import is saved.
+    pub fn cancel_scan(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        self.cancel_scan.store(true, Ordering::SeqCst);
+    }
+
+    pub fn reset_scan_control(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        self.cancel_scan.store(false, Ordering::SeqCst);
+    }
+
     pub fn shutdown(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
+        self.cancel_scan.store(true, Ordering::SeqCst);
         let _ = self.tx.send(WorkerCommand::Shutdown);
         let finished = self
             .done_rx
@@ -134,6 +166,7 @@ impl WorkerHandle {
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
+        self.cancel_scan.store(true, Ordering::SeqCst);
         let _ = self.tx.send(WorkerCommand::Shutdown);
     }
 }
@@ -152,10 +185,13 @@ fn worker_loop(
     command_rx: Receiver<WorkerCommand>,
     message_tx: Sender<WorkerMessage>,
     cancel: Arc<AtomicBool>,
+    cancel_scan: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     done_tx: Sender<()>,
 ) {
     let mut watch_enabled = false;
     let mut watch_roots: Vec<String> = Vec::new();
+    let mut extra_formats = false;
     let mut baseline: Option<HashMap<String, FileSignature>> = None;
     let interval = watch_interval();
     let mut last_watch = Instant::now();
@@ -168,8 +204,13 @@ fn worker_loop(
             Ok(WorkerCommand::Shutdown) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 break;
             }
-            Ok(WorkerCommand::SetWatch { enabled, roots }) => {
+            Ok(WorkerCommand::SetWatch {
+                enabled,
+                roots,
+                extra_formats: formats,
+            }) => {
                 watch_enabled = enabled;
+                extra_formats = formats;
                 watch_roots = roots
                     .into_iter()
                     .map(|root| normalize_folder(root))
@@ -181,7 +222,9 @@ fn worker_loop(
                 roots,
                 prune,
                 force_analysis,
+                extra_formats: formats,
             }) => {
+                extra_formats = formats;
                 if roots.is_empty() {
                     let _ = message_tx.send(WorkerMessage::Error(
                         "No music folders configured. Press o to add one.".to_string(),
@@ -192,14 +235,19 @@ fn worker_loop(
                         &library,
                         &message_tx,
                         &cancel,
+                        &cancel_scan,
+                        &paused,
                         roots,
                         prune,
                         force_analysis,
                         false,
+                        extra_formats,
                     );
+                    paused.store(false, Ordering::SeqCst);
                 }
                 if watch_enabled && !watch_roots.is_empty() {
-                    baseline = Some(collect_snapshot(&watch_roots).files);
+                    baseline =
+                        Some(collect_snapshot_with(&watch_roots, extra_formats, None, None).files);
                     last_watch = Instant::now();
                 }
             }
@@ -211,7 +259,7 @@ fn worker_loop(
         }
         if watch_enabled && !watch_roots.is_empty() && last_watch.elapsed() >= interval {
             last_watch = Instant::now();
-            let snapshot = collect_snapshot(&watch_roots);
+            let snapshot = collect_snapshot_with(&watch_roots, extra_formats, None, None);
             let previous = match baseline.take() {
                 Some(baseline) => baseline,
                 None => {
@@ -279,17 +327,23 @@ fn worker_loop(
                     change.removed.len()
                 );
                 let _ = message_tx.send(WorkerMessage::WatchTriggered(message));
+                cancel_scan.store(false, Ordering::SeqCst);
+                paused.store(false, Ordering::SeqCst);
                 perform_scan(
                     &paths,
                     &library,
                     &message_tx,
                     &cancel,
+                    &cancel_scan,
+                    &paused,
                     watch_roots.clone(),
                     true,
                     false,
                     true,
+                    extra_formats,
                 );
-                baseline = Some(collect_snapshot(&watch_roots).files);
+                baseline =
+                    Some(collect_snapshot_with(&watch_roots, extra_formats, None, None).files);
                 last_watch = Instant::now();
             }
         }
@@ -324,6 +378,33 @@ fn send_progress(
     }));
 }
 
+fn scan_stopped(cancel: &AtomicBool, cancel_scan: &AtomicBool) -> bool {
+    cancel.load(Ordering::SeqCst) || cancel_scan.load(Ordering::SeqCst)
+}
+
+/// Blocks while paused. Returns false when the scan was cancelled. ffprobe
+/// and ffmpeg calls already in flight are allowed to finish; the next file is
+/// where the pause takes effect.
+fn scan_checkpoint(paused: &AtomicBool, cancel: &AtomicBool, cancel_scan: &AtomicBool) -> bool {
+    while paused.load(Ordering::SeqCst) {
+        if scan_stopped(cancel, cancel_scan) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    !scan_stopped(cancel, cancel_scan)
+}
+
+/// Cancelled scans must not leave half-imported tracks in the live cache.
+/// Restore the pre-scan snapshot so the next save cannot persist partial work.
+fn restore_library(library: &Arc<RwLock<Library>>, original: &Option<Library>) {
+    if let Some(original) = original {
+        if let Ok(mut library) = library.write() {
+            *library = original.clone();
+        }
+    }
+}
+
 fn save_snapshot(library: &Arc<RwLock<Library>>, path: &Path) -> Result<usize, String> {
     let library = library
         .read()
@@ -340,10 +421,13 @@ fn perform_scan(
     library: &Arc<RwLock<Library>>,
     message_tx: &Sender<WorkerMessage>,
     cancel: &AtomicBool,
+    cancel_scan: &AtomicBool,
+    paused: &AtomicBool,
     roots: Vec<String>,
     prune: bool,
     force_analysis: bool,
     auto: bool,
+    extra_formats: bool,
 ) {
     let started = Instant::now();
     let roots: Vec<String> = roots
@@ -402,7 +486,34 @@ fn perform_scan(
         0.0,
     );
 
-    let snapshot = collect_snapshot(&roots);
+    let snapshot = collect_snapshot_with(&roots, extra_formats, Some(paused), Some(cancel_scan));
+    if scan_stopped(cancel, cancel_scan) {
+        tracker.finish("scan cancelled", vec![("phase", json!("cancelled"))]);
+        log_scan_summary(
+            &paths.analysis_log,
+            &["Scan cancelled before any changes".to_string()],
+        );
+        let tracks = library
+            .read()
+            .map(|library| library.tracks.len())
+            .unwrap_or(0);
+        let _ = message_tx.send(WorkerMessage::Finished(ScanOutcome {
+            summary: "Scan cancelled".to_string(),
+            removed_ids: Vec::new(),
+            tracks,
+            edges: 0,
+            loaded: 0,
+            updated: 0,
+            analyzed: 0,
+            failed: 0,
+            cancelled: true,
+            error: None,
+        }));
+        return;
+    }
+    // Keep a rollback point until the scan commits its final save.
+    let original_library = library.read().ok().map(|library| library.clone());
+
     let current_signatures = snapshot.files.clone();
     let current_paths: HashSet<String> = current_signatures.keys().cloned().collect();
     let existing_roots: HashSet<String> = snapshot
@@ -508,7 +619,7 @@ fn perform_scan(
     );
 
     for (index, path) in files.iter().enumerate() {
-        if cancel.load(Ordering::SeqCst) {
+        if !scan_checkpoint(paused, cancel, cancel_scan) {
             break;
         }
         let file_path = Path::new(path);
@@ -598,7 +709,7 @@ fn perform_scan(
         let meta = match probe_metadata(file_path) {
             Ok(meta) => meta,
             Err(error) => {
-                if has_audio_extension(file_path) {
+                if has_audio_extension_with(file_path, extra_formats) {
                     errors.push(error);
                 } else {
                     skipped += 1;
@@ -729,7 +840,7 @@ fn perform_scan(
     );
 
     for (index, (id, path)) in targets.iter().enumerate() {
-        if cancel.load(Ordering::SeqCst) {
+        if !scan_checkpoint(paused, cancel, cancel_scan) {
             break;
         }
         let (display, name) = {
@@ -803,7 +914,7 @@ fn perform_scan(
     tracker.set_extra("failed", json!(failed));
 
     // Graph rebuild.
-    if !cancel.load(Ordering::SeqCst) {
+    if !scan_stopped(cancel, cancel_scan) {
         tracker.update(
             Some("graph"),
             Some(0),
@@ -836,8 +947,36 @@ fn perform_scan(
                     return;
                 }
             };
-            build_similarity_graph(&library, 6, 0.5)
+            build_similarity_graph(&library, 6, 0.5, || {
+                scan_checkpoint(paused, cancel, cancel_scan)
+            })
         };
+        if scan_stopped(cancel, cancel_scan) {
+            // The graph build was interrupted. Leave the previous graph in
+            // place; the partial result is not saved.
+            tracker.finish("scan cancelled", vec![("phase", json!("graph cancelled"))]);
+            log_scan_summary(
+                &paths.analysis_log,
+                &["Scan cancelled while rebuilding the similarity graph".to_string()],
+            );
+            restore_library(library, &original_library);
+            let _ = message_tx.send(WorkerMessage::Finished(ScanOutcome {
+                summary: "Scan cancelled".to_string(),
+                removed_ids: Vec::new(),
+                tracks: library
+                    .read()
+                    .map(|library| library.tracks.len())
+                    .unwrap_or(0),
+                edges: 0,
+                loaded: 0,
+                updated: 0,
+                analyzed: 0,
+                failed: 0,
+                cancelled: true,
+                error: None,
+            }));
+            return;
+        }
         edges = stats.edges;
         average_weight = stats.average_weight;
         if let Ok(mut library) = library.write() {
@@ -866,13 +1005,13 @@ fn perform_scan(
         );
     }
 
-    let track_count = library
+    let mut track_count = library
         .read()
         .map(|library| library.tracks.len())
         .unwrap_or(0);
 
-    // Save.
-    if !cancel.load(Ordering::SeqCst) {
+    // Save. Wait out a pause so :stop never races with the final write.
+    if scan_checkpoint(paused, cancel, cancel_scan) {
         tracker.update(
             Some("save"),
             Some(0),
@@ -895,6 +1034,17 @@ fn perform_scan(
             Some("library saved"),
             true,
         );
+    }
+
+    let cancelled = scan_stopped(cancel, cancel_scan);
+    if cancelled {
+        restore_library(library, &original_library);
+        track_count = library
+            .read()
+            .map(|library| library.tracks.len())
+            .unwrap_or(track_count);
+        edges = 0;
+        average_weight = 0.0;
     }
 
     lines.insert(0, format!("Loaded tracks: {loaded}"));
@@ -945,7 +1095,7 @@ fn perform_scan(
         );
     } else {
         tracker.finish(
-            if cancel.load(Ordering::SeqCst) {
+            if cancelled {
                 "scan cancelled"
             } else {
                 "analysis complete"
@@ -965,13 +1115,14 @@ fn perform_scan(
 
     let _ = message_tx.send(WorkerMessage::Finished(ScanOutcome {
         summary: lines.join("\n"),
-        removed_ids,
+        removed_ids: if cancelled { Vec::new() } else { removed_ids },
         tracks: track_count,
         edges,
         loaded,
         updated,
         analyzed,
         failed,
+        cancelled,
         error: save_error,
     }));
 }

@@ -14,6 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use serde_json::Map;
 
 use crate::cover::{CoverAnimation, CoverRender, CoverState};
+use crate::logging;
 use crate::model::{normalize_text, Library, Track};
 use crate::paths::{
     display_folder, expand_user, format_time, home_dir, lexical_absolute, path_is_within, AppPaths,
@@ -22,7 +23,7 @@ use crate::player::{Player, PlayerError};
 use crate::rng::Rng;
 use crate::similarity::{radio_track_ids, recommendations};
 use crate::spectrum::Spectrum;
-use crate::store::{self, FolderStore, PlaylistStore, SettingsStore, FPS_MODES};
+use crate::store::{self, FolderStore, PlaylistStore, SessionState, SettingsStore, FPS_MODES};
 use crate::theme::{Theme, ThemeMode};
 use crate::worker::{ProgressInfo, ScanOutcome, WorkerCommand, WorkerHandle, WorkerMessage};
 
@@ -34,6 +35,7 @@ const SIDEBAR_MIN_WIDTH: u16 = 84;
 /// Rows moved by one mouse-wheel notch.
 pub const WHEEL_STEP: isize = 3;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
+const SESSION_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // Views and navigation
@@ -739,6 +741,7 @@ pub enum SettingsRow {
     FrameRate,
     CoverMotion,
     CoverArt,
+    ExtraFormats,
     Watch,
     Folder(usize),
     AddFolder,
@@ -851,6 +854,25 @@ fn browser_path(value: &str) -> PathBuf {
     } else {
         lexical_absolute(&expanded)
     }
+}
+
+fn common_prefix(values: &[String]) -> String {
+    let Some(first) = values.first() else {
+        return String::new();
+    };
+    let first: Vec<char> = first.chars().collect();
+    let mut length = first.len();
+    for value in values.iter().skip(1) {
+        let other: Vec<char> = value.chars().collect();
+        length = length.min(other.len());
+        for index in 0..length {
+            if !first[index].to_lowercase().eq(other[index].to_lowercase()) {
+                length = index;
+                break;
+            }
+        }
+    }
+    first[..length].iter().collect()
 }
 
 fn filesystem_roots() -> Vec<PathBuf> {
@@ -1064,6 +1086,131 @@ impl FolderBrowser {
         }
     }
 
+    /// Directory completion for the typed path. Matching is case-insensitive
+    /// and skips hidden dotfolders, matching the tree's own rules.
+    fn completion_suggestions(&self) -> Vec<PathBuf> {
+        let raw = self.input.value.trim().to_string();
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        let expanded = expand_user(Path::new(&raw));
+        let path = if expanded.is_absolute() {
+            expanded
+        } else {
+            lexical_absolute(&expanded)
+        };
+        let typed_directory = raw.ends_with('/') || raw.ends_with('\\');
+        let (directory, prefix) = if typed_directory {
+            (path, String::new())
+        } else {
+            let directory = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let prefix = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            (directory, prefix)
+        };
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return Vec::new();
+        };
+        let mut matches: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .map(|entry| entry.path())
+            .filter(|candidate| candidate.is_dir())
+            .filter(|candidate| {
+                prefix.is_empty()
+                    || candidate
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_lowercase().starts_with(&prefix))
+                        .unwrap_or(false)
+            })
+            .collect();
+        matches.sort_by_key(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        });
+        matches.truncate(12);
+        matches
+    }
+
+    fn complete_path(&mut self) {
+        let suggestions = self.completion_suggestions();
+        if suggestions.is_empty() {
+            self.error = Some("No matching folders; type more of the path.".to_string());
+            return;
+        }
+        self.error = None;
+        let target = if suggestions.len() == 1 {
+            suggestions[0].clone()
+        } else {
+            let names: Vec<String> = suggestions
+                .iter()
+                .filter_map(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .collect();
+            let common = common_prefix(&names);
+            let Some(parent) = suggestions[0].parent() else {
+                return;
+            };
+            if common.is_empty() {
+                self.error = Some(format!(
+                    "{} matches: {}",
+                    suggestions.len(),
+                    suggestions
+                        .iter()
+                        .take(4)
+                        .filter_map(|path| path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                return;
+            }
+            parent.join(common)
+        };
+        let text = target.to_string_lossy().into_owned();
+        if text != self.input.value {
+            self.input.value = text;
+            self.input.cursor = self.input.value.len();
+        }
+        if target.is_dir() {
+            let _ = self.go_to_typed();
+        }
+    }
+
+    pub fn completion_hint(&self) -> Option<String> {
+        let suggestions = self.completion_suggestions();
+        if suggestions.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = suggestions
+            .iter()
+            .take(4)
+            .filter_map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .collect();
+        let more = suggestions.len().saturating_sub(names.len());
+        Some(format!(
+            "Tab completes: {}{}",
+            names.join(", "),
+            if more > 0 {
+                format!(" (+{more})")
+            } else {
+                String::new()
+            }
+        ))
+    }
+
     fn go_to_typed(&mut self) -> bool {
         let raw = self.input.value.trim().to_string();
         if raw.is_empty() {
@@ -1160,6 +1307,7 @@ pub struct App {
     pub status: String,
     pub status_kind: StatusKind,
     pub scan: Option<ProgressInfo>,
+    pub scan_paused: bool,
     pending_scan: Option<bool>,
     pub should_quit: bool,
 
@@ -1175,10 +1323,28 @@ pub struct App {
     pub rng: Rng,
     saved_volume: i32,
     last_player_error: Option<String>,
+    last_session: SessionState,
+    last_session_save: Instant,
 }
 
 impl App {
     pub fn new(paths: AppPaths, theme_override: Option<ThemeMode>) -> Self {
+        // Keep one date-stamped copy of every JSON store. This happens before
+        // the first load so a damaged current file can be compared with the
+        // last known-good copy.
+        let backup_dir = paths.data_dir.join("backups");
+        for path in [
+            &paths.library,
+            &paths.folders,
+            &paths.playlists,
+            &paths.settings,
+            &paths.session,
+        ] {
+            if let Err(error) = crate::util::daily_backup(path, &backup_dir, 14) {
+                logging::warn("backup", format!("{}: {error}", path.display()));
+            }
+        }
+
         let mut prefs = SettingsStore::load(paths.settings.clone());
         let theme_mode = theme_override
             .or_else(ThemeMode::from_env_opt)
@@ -1190,6 +1356,7 @@ impl App {
         let library = Arc::new(RwLock::new(library));
         let mut folders = FolderStore::load(paths.folders.clone());
         let playlists = PlaylistStore::load(paths.playlists.clone());
+        let saved_session = store::load_session(&paths.session);
         let player = Player::new(Arc::clone(&library), 80);
         let worker = WorkerHandle::spawn(paths.clone(), Arc::clone(&library));
 
@@ -1225,6 +1392,7 @@ impl App {
             status: String::new(),
             status_kind: StatusKind::Info,
             scan: None,
+            scan_paused: false,
             pending_scan: None,
             should_quit: false,
             theme_mode,
@@ -1236,8 +1404,13 @@ impl App {
             width: 120,
             height: 40,
             rng: Rng::from_time(),
-            saved_volume: 80,
+            saved_volume: saved_session
+                .as_ref()
+                .map(|session| session.volume.max(1))
+                .unwrap_or(80),
             last_player_error: None,
+            last_session: SessionState::default(),
+            last_session_save: Instant::now(),
         };
 
         // Move the real folder list in after constructing the skeleton above.
@@ -1254,6 +1427,7 @@ impl App {
         app.worker.send(WorkerCommand::SetWatch {
             enabled: app.folders.watch_enabled,
             roots: app.folders.folders.clone(),
+            extra_formats: app.prefs.extra_formats,
         });
 
         if let Some(error) = report.error {
@@ -1274,19 +1448,138 @@ impl App {
         }
 
         app.prune_playlists();
-
         if auto_scan {
             app.start_scan(false);
+        }
+        // Restore after the startup scan message so the user can see where
+        // playback will continue. The scan bar still shows scan progress.
+        if let Some(session) = saved_session {
+            app.restore_session(session);
         }
         app.refresh();
         app
     }
 
     pub fn shutdown(&mut self) {
+        self.persist_session(true);
         self.spectrum.stop();
         self.cover.shutdown();
         self.worker.shutdown();
         self.player.shutdown();
+    }
+
+    fn restore_session(&mut self, session: SessionState) {
+        self.player.restore_session(&session);
+        self.saved_volume = self.player.volume.max(1);
+
+        if std::env::var_os("GBONDS_COVER").is_none() {
+            if let Some(animation) = session
+                .cover_animation
+                .as_deref()
+                .and_then(CoverAnimation::parse)
+            {
+                self.cover.set_animation(animation);
+            }
+        }
+        if std::env::var_os("GBONDS_COVER_RENDER").is_none() {
+            if let Some(render) = session.cover_render.as_deref().and_then(CoverRender::parse) {
+                self.cover.set_render(render);
+            }
+        }
+        self.view = match session.view.as_deref() {
+            Some("for-you") => View::ForYou,
+            Some("queue") => View::Queue,
+            Some("playlists") => View::Playlists,
+            _ => View::Library,
+        };
+        self.focus = Focus::Content;
+        if self.view == View::Queue {
+            self.queue_selected = self.player.queue_index.max(0) as usize;
+        }
+        if let Some(track) = self.player.current_track() {
+            logging::info(
+                "session",
+                format!(
+                    "restored {} at {} (volume {}, {} queue items)",
+                    track.title_artist(),
+                    format_time(self.player.position()),
+                    self.player.volume,
+                    self.player.queue.len()
+                ),
+            );
+            self.set_status(
+                StatusKind::Info,
+                format!(
+                    "Session restored: {} at {} · press c to continue",
+                    track.title_artist(),
+                    format_time(self.player.position())
+                ),
+            );
+        }
+        self.last_session = self.session_state();
+        self.last_session_save = Instant::now();
+    }
+
+    fn session_state(&self) -> SessionState {
+        SessionState {
+            last_track: self.player.current_id.clone(),
+            queue: self.player.queue.clone(),
+            queue_index: self.player.queue_index,
+            position: self.player.position(),
+            volume: self.player.volume,
+            shuffle: self.player.shuffle,
+            repeat: self.player.repeat.clone(),
+            cover_animation: Some(self.cover.animation.label().to_string()),
+            cover_render: Some(self.cover.render.label().to_string()),
+            view: Some(
+                match self.view {
+                    View::Library => "library",
+                    View::ForYou => "for-you",
+                    View::Queue => "queue",
+                    View::Playlists => "playlists",
+                }
+                .to_string(),
+            ),
+        }
+    }
+
+    fn persist_session(&mut self, force: bool) {
+        if !force && self.last_session_save.elapsed() < SESSION_SAVE_INTERVAL {
+            return;
+        }
+        let state = self.session_state();
+        if !force && state == self.last_session {
+            return;
+        }
+        match store::save_session(&self.paths.session, &state) {
+            Ok(()) => {
+                self.last_session = state;
+                self.last_session_save = Instant::now();
+            }
+            Err(error) => logging::warn("session", format!("cannot save: {error}")),
+        }
+    }
+
+    /// Explain the absence of HD cover support once at startup. The terminal
+    /// still gets readable ASCII/pixel art, but the user should know why the
+    /// picture is not the native image.
+    pub fn announce_graphics(&mut self) {
+        if self.cover.hd_available() {
+            logging::info(
+                "cover",
+                format!("HD graphics via {}", self.cover.hd_protocol_label()),
+            );
+            return;
+        }
+        let render = self.cover.render_label();
+        let warning =
+            format!("no HD cover support (using {render}); kitty/sixel/iTerm2 enable HD · ? help");
+        if self.status.is_empty() {
+            self.set_status(StatusKind::Info, warning);
+        } else if !self.status.contains("no HD cover support") {
+            self.status.push_str(" · ");
+            self.status.push_str(&warning);
+        }
     }
 
     pub fn detect_cover_graphics(&mut self) {
@@ -1314,6 +1607,7 @@ impl App {
             SettingsRow::FrameRate,
             SettingsRow::CoverMotion,
             SettingsRow::CoverArt,
+            SettingsRow::ExtraFormats,
             SettingsRow::Watch,
         ];
         rows.extend((0..self.folders.folders.len()).map(SettingsRow::Folder));
@@ -1479,6 +1773,7 @@ impl App {
     }
 
     fn player_error(&mut self, error: PlayerError) {
+        logging::error("player", &error.0);
         self.warn(error.0);
     }
 
@@ -1574,9 +1869,22 @@ impl App {
             return;
         }
         if let Some(overlay) = self.overlay.take() {
+            // Text-entry overlays must receive the actual characters; all
+            // navigation/action overlays get the layout-independent mapping.
+            let text_entry = match &overlay {
+                Overlay::Jump(_) => true,
+                Overlay::FolderBrowser(state) => state.focus == FolderFocus::Path,
+                _ => false,
+            };
+            let key = if text_entry {
+                key
+            } else {
+                translate_layout_key(key)
+            };
             self.handle_overlay_key(overlay, key);
             return;
         }
+        let key = translate_layout_key(key);
         if let Some(pending) = self.pending.take() {
             match pending {
                 PendingKey::G => {
@@ -2505,13 +2813,19 @@ impl App {
                 let path_focus = state.focus == FolderFocus::Path;
                 match key.code {
                     KeyCode::Esc => keep = false,
-                    KeyCode::Tab | KeyCode::BackTab => {
+                    KeyCode::Tab => {
                         if path_focus {
-                            state.go_to_typed();
-                            state.focus = FolderFocus::Tree;
+                            state.complete_path();
                         } else {
                             state.focus = FolderFocus::Path;
                         }
+                    }
+                    KeyCode::BackTab => {
+                        state.focus = if path_focus {
+                            FolderFocus::Tree
+                        } else {
+                            FolderFocus::Path
+                        };
                     }
                     KeyCode::Enter => {
                         if self.add_browser_folder(state) {
@@ -3365,6 +3679,7 @@ impl App {
         self.worker.send(WorkerCommand::SetWatch {
             enabled: self.folders.watch_enabled,
             roots: self.folders.folders.clone(),
+            extra_formats: self.prefs.extra_formats,
         });
     }
 
@@ -3396,10 +3711,13 @@ impl App {
             self.info("Scan queued — it will start after the current pass");
             return;
         }
+        self.worker.reset_scan_control();
+        self.scan_paused = false;
         self.worker.send(WorkerCommand::Scan {
             roots,
             prune,
             force_analysis,
+            extra_formats: self.prefs.extra_formats,
         });
         self.scan = Some(ProgressInfo {
             stage: "scan".to_string(),
@@ -3424,6 +3742,40 @@ impl App {
             } else {
                 "Scanning music folders…"
             },
+        );
+    }
+
+    fn toggle_scan_pause(&mut self) {
+        if self.scan.is_none() {
+            self.info("No scan or analysis is running");
+            return;
+        }
+        self.scan_paused = !self.scan_paused;
+        self.worker.set_paused(self.scan_paused);
+        if self.scan_paused {
+            logging::info("scan", "paused by user");
+            self.set_status(
+                StatusKind::Working,
+                "Scan paused · :stop or :resume to continue · :cancel to abort",
+            );
+        } else {
+            logging::info("scan", "resumed by user");
+            self.set_status(StatusKind::Working, "Scan resumed…");
+        }
+    }
+
+    fn cancel_scan(&mut self) {
+        if self.scan.is_none() {
+            self.info("No scan or analysis is running");
+            return;
+        }
+        self.pending_scan = None;
+        self.scan_paused = false;
+        self.worker.cancel_scan();
+        logging::warn("scan", "cancel requested by user");
+        self.set_status(
+            StatusKind::Working,
+            "Cancelling scan after the current file…",
         );
     }
 
@@ -3654,6 +4006,9 @@ impl App {
                     self.success(format!("Cover art: {}", self.cover.render_label()));
                 }
             }
+            SettingsRow::ExtraFormats => {
+                self.set_extra_formats(!self.prefs.extra_formats);
+            }
             SettingsRow::Watch => self.toggle_watch(),
             SettingsRow::Folder(_) | SettingsRow::AddFolder | SettingsRow::Rescan => {}
         }
@@ -3666,6 +4021,9 @@ impl App {
             SettingsRow::FrameRate => self.cycle_fps(1),
             SettingsRow::CoverMotion => self.cycle_cover_animation(),
             SettingsRow::CoverArt => self.cycle_cover_render(),
+            SettingsRow::ExtraFormats => {
+                self.set_extra_formats(!self.prefs.extra_formats);
+            }
             SettingsRow::Watch => self.toggle_watch(),
             SettingsRow::AddFolder => {
                 self.open_folder_browser();
@@ -3704,6 +4062,23 @@ impl App {
         self.fps = fps;
         self.prefs.set_fps(fps);
         self.success(format!("Frame rate: {fps} fps"));
+    }
+
+    fn set_extra_formats(&mut self, enabled: bool) {
+        if self.prefs.extra_formats == enabled {
+            return;
+        }
+        self.prefs.set_extra_formats(enabled);
+        self.sync_watch();
+        self.success(format!(
+            "Additional formats {}: mp4, mkv, webm, avi, mov and other containers with audio",
+            if enabled { "enabled" } else { "disabled" }
+        ));
+        // Turning the option on imports video containers; turning it off
+        // removes them again when the cache is pruned.
+        if !self.folders.folders.is_empty() {
+            self.start_scan(false);
+        }
     }
 
     fn cycle_fps(&mut self, direction: isize) {
@@ -3746,6 +4121,7 @@ impl App {
         if input.is_empty() {
             return;
         }
+        logging::info("command", input);
         if input.chars().all(|character| character.is_ascii_digit()) {
             self.goto_track(input);
             return;
@@ -3910,8 +4286,45 @@ impl App {
             "version" => self.success(format!("{APP_NAME} {APP_VERSION}")),
             "backend" => self.info(format!("Audio backend: {}", self.player.backend_name())),
             "stop" => {
-                self.player.stop();
-                self.info("Playback stopped");
+                if self.scan.is_some() {
+                    self.toggle_scan_pause();
+                } else {
+                    self.player.stop();
+                    self.info("Playback stopped");
+                }
+            }
+            "resume" | "continue" => {
+                if self.scan.is_some() {
+                    if self.scan_paused {
+                        self.toggle_scan_pause();
+                    } else {
+                        self.info("The scan is already running");
+                    }
+                } else if self.player.state() == "paused" {
+                    self.pause_resume();
+                } else {
+                    self.info("Nothing to resume");
+                }
+            }
+            "cancel" => self.cancel_scan(),
+            "formats" | "extra-formats" => {
+                if rest.is_empty() {
+                    self.info(format!(
+                        "Additional formats: {} · :formats on|off",
+                        if self.prefs.extra_formats {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    ));
+                } else {
+                    match rest {
+                        "on" | "enable" | "true" | "1" => self.set_extra_formats(true),
+                        "off" | "disable" | "false" | "0" => self.set_extra_formats(false),
+                        "toggle" => self.set_extra_formats(!self.prefs.extra_formats),
+                        _ => self.warn("Usage: :formats on|off|toggle"),
+                    }
+                }
             }
             "next" => self.next_track(),
             "prev" | "previous" => self.previous_track(),
@@ -4195,6 +4608,7 @@ impl App {
         let playing = self.player.state() == "playing";
         self.cover.tick(playing, self.fps);
         self.spectrum.tick(playing);
+        self.persist_session(false);
     }
 
     fn sync_cover(&mut self) {
@@ -4234,6 +4648,10 @@ impl App {
     fn handle_worker_message(&mut self, message: WorkerMessage) {
         match message {
             WorkerMessage::Started { auto, message } => {
+                logging::info(
+                    "worker",
+                    format!("{}: {message}", if auto { "watch" } else { "scan" }),
+                );
                 self.status_kind = StatusKind::Working;
                 self.status = if auto {
                     format!("Folder watcher: {message}")
@@ -4250,7 +4668,9 @@ impl App {
             }
             WorkerMessage::Finished(outcome) => self.finish_scan(outcome),
             WorkerMessage::Error(error) => {
+                logging::error("worker", &error);
                 self.scan = None;
+                self.scan_paused = false;
                 self.warn(error);
                 self.run_pending_scan();
             }
@@ -4259,6 +4679,8 @@ impl App {
 
     fn finish_scan(&mut self, outcome: ScanOutcome) {
         self.scan = None;
+        self.scan_paused = false;
+        self.worker.set_paused(false);
         for id in &outcome.removed_ids {
             self.player.remove_track(id);
         }
@@ -4267,7 +4689,26 @@ impl App {
         self.recommendations.invalidate();
         self.context.revision = 0;
         self.playlists_state.loaded_name = None;
+        if outcome.cancelled {
+            logging::warn(
+                "scan",
+                format!(
+                    "cancelled after {} tracks, {} analyzed, {} failed",
+                    outcome.tracks, outcome.analyzed, outcome.failed
+                ),
+            );
+            self.set_status(
+                StatusKind::Error,
+                format!(
+                    "Scan cancelled · {} tracks in the library · :scan to try again",
+                    outcome.tracks
+                ),
+            );
+            self.refresh();
+            return;
+        }
         if let Some(error) = outcome.error {
+            logging::error("scan", format!("finished with error: {error}"));
             self.warn(format!("Scan finished with an error: {error}"));
             self.run_pending_scan();
             return;
@@ -4291,6 +4732,7 @@ impl App {
         if !outcome.removed_ids.is_empty() {
             text.push_str(&format!(" · {} removed", outcome.removed_ids.len()));
         }
+        logging::info("scan", text.clone());
         self.success(text);
         self.refresh();
         self.run_pending_scan();
@@ -4306,6 +4748,70 @@ impl App {
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
+
+/// Maps the character produced by a Russian ЙЦУКЕН keyboard back to the key
+/// position the shortcuts use. Only command/navigation contexts call this;
+/// prompts and the folder path field keep the user's actual text.
+fn translate_layout_key(mut key: KeyEvent) -> KeyEvent {
+    if let KeyCode::Char(character) = key.code {
+        if let Some(mapped) = layout_character(character) {
+            key.code = KeyCode::Char(mapped);
+        }
+    }
+    key
+}
+
+fn layout_character(character: char) -> Option<char> {
+    let lower = character.to_lowercase().next()?;
+    let mapped = match lower {
+        'й' => 'q',
+        'ц' => 'w',
+        'у' => 'e',
+        'к' => 'r',
+        'е' => 't',
+        'н' => 'y',
+        'г' => 'u',
+        'ш' => 'i',
+        'щ' => 'o',
+        'з' => 'p',
+        'х' => '[',
+        'ъ' => ']',
+        'ф' => 'a',
+        'ы' => 's',
+        'в' => 'd',
+        'а' => 'f',
+        'п' => 'g',
+        'р' => 'h',
+        'о' => 'j',
+        'л' => 'k',
+        'д' => 'l',
+        'ж' => ';',
+        'э' => '\'',
+        'я' => 'z',
+        'ч' => 'x',
+        'с' => 'c',
+        'м' => 'v',
+        'и' => 'b',
+        'т' => 'n',
+        'ь' => 'm',
+        'б' => ',',
+        'ю' => '.',
+        'ё' => '`',
+        // The physical `/` key produces `.` (and `,` with Shift) on ЙЦУКЕН.
+        // Mapping them here keeps search and help reachable in that layout.
+        '.' => '/',
+        ',' => '?',
+        _ => return None,
+    };
+    let mapped = match character {
+        'Б' => '<',
+        'Ю' => '>',
+        'Ё' => '~',
+        _ if character.is_uppercase() => mapped.to_ascii_uppercase(),
+        _ => mapped,
+    };
+    Some(mapped)
+}
 
 fn track_actions_for(view: View, pane: PlaylistPane) -> Vec<TrackAction> {
     let mut actions = vec![
@@ -4621,6 +5127,66 @@ mod tests {
         browser.input.value = base.join("Missing").to_string_lossy().into_owned();
         browser.input.cursor = browser.input.value.len();
         assert!(!browser.go_to_typed());
+        assert!(browser.error.is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn layout_mapping_translates_russian_shortcuts() {
+        assert_eq!(layout_character('й'), Some('q'));
+        assert_eq!(layout_character('Ы'), Some('S'));
+        assert_eq!(layout_character('в'), Some('d'));
+        assert_eq!(layout_character('Ю'), Some('>'));
+        assert_eq!(layout_character('.'), Some('/'));
+        assert_eq!(layout_character(','), Some('?'));
+        assert_eq!(layout_character('a'), None);
+
+        let key = KeyEvent::new(KeyCode::Char('щ'), KeyModifiers::NONE);
+        assert_eq!(translate_layout_key(key).code, KeyCode::Char('o'));
+        let key = KeyEvent::new(KeyCode::Char('Ж'), KeyModifiers::NONE);
+        assert_eq!(translate_layout_key(key).code, KeyCode::Char(';'));
+    }
+
+    #[test]
+    fn folder_browser_completes_typed_paths() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("gbonds-complete-{}-{unique}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Albums/Alpha")).unwrap();
+        fs::create_dir_all(base.join("Albums/Alpine")).unwrap();
+        fs::create_dir_all(base.join("Albums/Beta")).unwrap();
+        fs::create_dir_all(base.join("Albums/.hidden")).unwrap();
+
+        let mut browser = FolderBrowser::with_roots(vec![base.clone()]);
+        let typed = base.join("Albums/Al");
+        browser.input.value = typed.to_string_lossy().into_owned();
+        browser.input.cursor = browser.input.value.len();
+        let suggestions = browser.completion_suggestions();
+        assert_eq!(suggestions.len(), 2);
+        assert!(suggestions
+            .iter()
+            .all(|path| path.ends_with("Alpha") || path.ends_with("Alpine")));
+
+        browser.complete_path();
+        assert!(browser.input.value.ends_with("Alp"));
+
+        browser.input.value = base.join("Albums/Alph").to_string_lossy().into_owned();
+        browser.input.cursor = browser.input.value.len();
+        browser.complete_path();
+        assert!(browser.input.value.ends_with("Alpha"));
+        assert_eq!(
+            browser.visible[browser.selected].path,
+            base.join("Albums/Alpha")
+        );
+
+        browser.input.value = base.join("Albums/.h").to_string_lossy().into_owned();
+        browser.input.cursor = browser.input.value.len();
+        browser.complete_path();
         assert!(browser.error.is_some());
 
         let _ = fs::remove_dir_all(&base);

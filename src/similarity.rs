@@ -204,6 +204,7 @@ pub fn build_similarity_graph(
     library: &Library,
     top_k: usize,
     metadata_weight: f64,
+    mut checkpoint: impl FnMut() -> bool,
 ) -> (Vec<Edge>, GraphStats) {
     let tracks: Vec<&Track> = library
         .tracks
@@ -214,7 +215,7 @@ pub fn build_similarity_graph(
         tracks: tracks.len(),
         ..Default::default()
     };
-    if tracks.len() < 2 {
+    if tracks.len() < 2 || !checkpoint() {
         return (Vec::new(), stats);
     }
     let matrix = audio_matrix(&tracks);
@@ -228,6 +229,9 @@ pub fn build_similarity_graph(
         .collect();
     let mut combined = vec![vec![0.0_f64; n]; n];
     for i in 0..n {
+        if !checkpoint() {
+            return (Vec::new(), stats);
+        }
         for j in 0..n {
             let audio = ((dot(&matrix[i], &matrix[j]) + 1.0) / 2.0).clamp(0.0, 1.0);
             let meta = metadata_similarity(&metadata[i], &metadata[j]);
@@ -237,6 +241,9 @@ pub fn build_similarity_graph(
 
     let mut edges: HashMap<(usize, usize), f64> = HashMap::new();
     for i in 0..n {
+        if !checkpoint() {
+            return (Vec::new(), stats);
+        }
         let mut order: Vec<(usize, f64)> = (0..n)
             .filter(|j| *j != i)
             .map(|j| (j, combined[i][j]))
@@ -257,6 +264,9 @@ pub fn build_similarity_graph(
     }
 
     for i in 0..n {
+        if !checkpoint() {
+            return (Vec::new(), stats);
+        }
         for j in (i + 1)..n {
             let same_album = !metadata[i].album.is_empty()
                 && metadata[i].album != "unknown"

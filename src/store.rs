@@ -22,6 +22,8 @@ pub const STATE_FORMAT: &str = "tui-music-analysis-state";
 pub const STATE_VERSION: u32 = 1;
 pub const SETTINGS_FORMAT: &str = "tui-music-settings";
 pub const SETTINGS_VERSION: u32 = 1;
+pub const SESSION_FORMAT: &str = "gbonds-session";
+pub const SESSION_VERSION: u32 = 1;
 pub const DEFAULT_FPS: u8 = 20;
 pub const FPS_MODES: [u8; 5] = [5, 10, 20, 30, 60];
 
@@ -308,6 +310,7 @@ pub struct SettingsStore {
     pub path: PathBuf,
     pub theme: Option<ThemeMode>,
     pub fps: u8,
+    pub extra_formats: bool,
     pub error: Option<String>,
 }
 
@@ -321,6 +324,8 @@ struct SettingsFile {
     theme: Option<String>,
     #[serde(default)]
     fps: Option<u8>,
+    #[serde(default)]
+    extra_formats: bool,
 }
 
 #[derive(Serialize)]
@@ -330,6 +335,7 @@ struct SettingsOut<'a> {
     saved_at: String,
     theme: &'a str,
     fps: u8,
+    extra_formats: bool,
 }
 
 impl SettingsStore {
@@ -338,6 +344,7 @@ impl SettingsStore {
             path,
             theme: None,
             fps: DEFAULT_FPS,
+            extra_formats: false,
             error: None,
         };
         let text = match fs::read_to_string(&store.path) {
@@ -361,6 +368,7 @@ impl SettingsStore {
         }
         store.theme = file.theme.as_deref().and_then(ThemeMode::parse);
         store.fps = file.fps.map(normalize_fps).unwrap_or(DEFAULT_FPS);
+        store.extra_formats = file.extra_formats;
         store
     }
 
@@ -371,6 +379,7 @@ impl SettingsStore {
             saved_at: utc_now(),
             theme: self.theme.unwrap_or(ThemeMode::Auto).label(),
             fps: normalize_fps(self.fps),
+            extra_formats: self.extra_formats,
         };
         atomic_write_json(&self.path, &output)
     }
@@ -384,6 +393,126 @@ impl SettingsStore {
         self.fps = normalize_fps(fps);
         let _ = self.save();
     }
+
+    pub fn set_extra_formats(&mut self, enabled: bool) {
+        if self.extra_formats == enabled {
+            return;
+        }
+        self.extra_formats = enabled;
+        let _ = self.save();
+    }
+}
+
+/// Everything needed to put the player back where the user left it. The queue
+/// is pure data, so restoring it never touches the filesystem or starts mpv
+/// until the user actually resumes playback.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionState {
+    pub last_track: Option<String>,
+    pub queue: Vec<String>,
+    pub queue_index: i64,
+    pub position: f64,
+    pub volume: i32,
+    pub shuffle: bool,
+    pub repeat: String,
+    pub cover_animation: Option<String>,
+    pub cover_render: Option<String>,
+    pub view: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct SessionFile {
+    format: String,
+    version: u32,
+    last_track: Option<String>,
+    queue: Vec<String>,
+    queue_index: i64,
+    position: f64,
+    volume: i32,
+    shuffle: bool,
+    repeat: String,
+    cover_animation: Option<String>,
+    cover_render: Option<String>,
+    view: Option<String>,
+}
+
+impl Default for SessionFile {
+    fn default() -> Self {
+        Self {
+            format: SESSION_FORMAT.to_string(),
+            version: SESSION_VERSION,
+            last_track: None,
+            queue: Vec::new(),
+            queue_index: -1,
+            position: 0.0,
+            volume: 80,
+            shuffle: false,
+            repeat: "off".to_string(),
+            cover_animation: None,
+            cover_render: None,
+            view: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SessionOut<'a> {
+    format: &'static str,
+    version: u32,
+    saved_at: String,
+    last_track: Option<&'a str>,
+    queue: &'a [String],
+    queue_index: i64,
+    position: f64,
+    volume: i32,
+    shuffle: bool,
+    repeat: &'a str,
+    cover_animation: Option<&'a str>,
+    cover_render: Option<&'a str>,
+    view: Option<&'a str>,
+}
+
+pub fn load_session(path: &Path) -> Option<SessionState> {
+    let text = fs::read_to_string(path).ok()?;
+    let file: SessionFile = serde_json::from_str(&text).ok()?;
+    if file.format != SESSION_FORMAT || file.version != SESSION_VERSION {
+        return None;
+    }
+    Some(SessionState {
+        last_track: file.last_track,
+        queue: file.queue,
+        queue_index: file.queue_index,
+        position: file.position.max(0.0),
+        volume: file.volume.clamp(0, 100),
+        shuffle: file.shuffle,
+        repeat: match file.repeat.as_str() {
+            "all" | "one" => file.repeat,
+            _ => "off".to_string(),
+        },
+        cover_animation: file.cover_animation,
+        cover_render: file.cover_render,
+        view: file.view,
+    })
+}
+
+pub fn save_session(path: &Path, session: &SessionState) -> anyhow::Result<()> {
+    let output = SessionOut {
+        format: SESSION_FORMAT,
+        version: SESSION_VERSION,
+        saved_at: utc_now(),
+        last_track: session.last_track.as_deref(),
+        queue: &session.queue,
+        queue_index: session.queue_index,
+        position: session.position,
+        volume: session.volume,
+        shuffle: session.shuffle,
+        repeat: &session.repeat,
+        cover_animation: session.cover_animation.as_deref(),
+        cover_render: session.cover_render.as_deref(),
+        view: session.view.as_deref(),
+    };
+    atomic_write_json(path, &output)
 }
 
 #[derive(Clone, Debug)]
@@ -943,14 +1072,17 @@ mod tests {
 
         settings.set_theme(crate::theme::ThemeMode::Light);
         settings.set_fps(60);
+        settings.set_extra_formats(true);
         let loaded = SettingsStore::load(path.clone());
         assert_eq!(loaded.theme, Some(crate::theme::ThemeMode::Light));
         assert_eq!(loaded.fps, 60);
+        assert!(loaded.extra_formats);
         assert!(loaded.error.is_none());
 
         let raw = fs::read_to_string(&path).expect("read settings");
         assert!(raw.contains("tui-music-settings"));
         assert!(raw.contains("\"fps\": 60"));
+        assert!(raw.contains("\"extra_formats\": true"));
         fs::write(
             &path,
             r#"{"format":"tui-music-settings","version":1,"theme":"dark","fps":7}"#,
@@ -959,6 +1091,35 @@ mod tests {
         let loaded = SettingsStore::load(path.clone());
         assert_eq!(loaded.theme, Some(crate::theme::ThemeMode::Dark));
         assert_eq!(loaded.fps, DEFAULT_FPS);
+        assert!(!loaded.extra_formats);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn session_roundtrip_keeps_queue_and_playback_state() {
+        let path = scratch_path("session");
+        let session = SessionState {
+            last_track: Some("track-2".to_string()),
+            queue: vec!["track-1".to_string(), "track-2".to_string()],
+            queue_index: 1,
+            position: 42.5,
+            volume: 35,
+            shuffle: true,
+            repeat: "all".to_string(),
+            cover_animation: Some("spin".to_string()),
+            cover_render: Some("pixel".to_string()),
+            view: Some("queue".to_string()),
+        };
+        save_session(&path, &session).expect("save session");
+        let loaded = load_session(&path).expect("load session");
+        assert_eq!(loaded, session);
+
+        fs::write(
+            &path,
+            r#"{"format":"gbonds-session","version":999,"queue":[]}"#,
+        )
+        .expect("write unsupported session");
+        assert!(load_session(&path).is_none());
         let _ = fs::remove_file(&path);
     }
 }

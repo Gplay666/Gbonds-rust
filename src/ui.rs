@@ -1281,8 +1281,9 @@ fn draw_scan(frame: &mut Frame, app: &App, area: Rect) {
     .clamp(0.0, 1.0);
     let chunks = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
     let label = format!(
-        " {} · {:.0}% · {} / {} {} ",
+        " {} · {}{:.0}% · {} / {} {} ",
         scan.stage,
+        if app.scan_paused { "paused · " } else { "" },
         progress * 100.0,
         scan.processed,
         scan.total,
@@ -1306,6 +1307,14 @@ fn draw_scan(frame: &mut Frame, app: &App, area: Rect) {
                 scan.elapsed, scan.failed, scan.edges
             ),
             theme.muted(),
+        ),
+        Span::styled(
+            if app.scan_paused {
+                "· :stop/:resume continue · :cancel abort · "
+            } else {
+                "· :stop pause · :cancel abort · "
+            },
+            Style::new().fg(theme.warn),
         ),
         Span::styled(truncate_chars(&current, 100), theme.muted()),
     ]);
@@ -1444,10 +1453,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let hint = if let Some(prefix) = app.prefix_hint() {
         prefix.to_string()
     } else if wide {
-        " j/k move · p play · c pause · Enter actions · space leader · / search · : cmd · ? help"
-            .to_string()
+        " j/k · p play · c pause · A folders · S settings · / search · : cmd · ? help".to_string()
     } else {
-        " j/k · p play · c pause · Enter actions · space leader · / search · ? help".to_string()
+        " j/k · p play · A folders · S settings · / search · ? help".to_string()
     };
     let right = format!(
         "{} · v{} ",
@@ -1492,7 +1500,7 @@ fn prompt_hint(kind: &PromptKind) -> &'static str {
     match kind {
         PromptKind::Search => " type to filter · Enter apply · Esc cancel · Ctrl-u clear line",
         PromptKind::Command => {
-            " Enter run · Esc cancel · ↑/↓ history · :help for commands · :w save · :scan rescan"
+            " Enter run · Esc cancel · ↑/↓ history · :stop pause scan · :cancel abort · :help commands"
         }
         PromptKind::AddFolder => " Enter add the folder and scan · ~ is expanded · Esc cancel",
         PromptKind::NewPlaylist { .. } => " Enter create the playlist · Esc cancel",
@@ -1692,7 +1700,7 @@ fn draw_folder_browser(frame: &mut Frame, app: &App, area: Rect, state: &FolderB
     frame.render_widget(Clear, rect);
     let block = panel(&theme, " Add music folder ")
         .title_bottom(Line::from(Span::styled(
-            " Tab path/tree · Enter add · j/k move · l/h open/close · Esc cancel ",
+            " Tab complete · BackTab tree · Enter add · j/k move · l/h open/close · Esc cancel ",
             theme.muted(),
         )))
         .padding(ratatui::widgets::Padding::new(1, 1, 0, 0));
@@ -1753,10 +1761,17 @@ fn draw_folder_browser(frame: &mut Frame, app: &App, area: Rect, state: &FolderB
             theme.error(),
         ))
     } else if path_focus {
-        Line::from(Span::styled(
-            "Type a path, then Tab to show it in the tree or Enter to add it.",
-            theme.muted(),
-        ))
+        if let Some(hint) = state.completion_hint() {
+            Line::from(Span::styled(
+                truncate_chars(&hint, chunks[1].width as usize),
+                theme.muted(),
+            ))
+        } else {
+            Line::from(Span::styled(
+                "Type a path; Tab completes folders, Enter adds. BackTab returns to the tree.",
+                theme.muted(),
+            ))
+        }
     } else {
         Line::from(Span::styled(
             "Choose a folder, or press i to type a path.",
@@ -1903,7 +1918,8 @@ fn draw_settings_overlay(frame: &mut Frame, area: Rect, app: &App, selected: usi
     for row in &rows {
         if matches!(
             row,
-            SettingsRow::Watch
+            SettingsRow::ExtraFormats
+                | SettingsRow::Watch
                 | SettingsRow::Folder(_)
                 | SettingsRow::AddFolder
                 | SettingsRow::Rescan
@@ -1947,6 +1963,16 @@ fn draw_settings_overlay(frame: &mut Frame, area: Rect, app: &App, selected: usi
                 app.cover.render_label().to_string(),
                 is_selected,
             ),
+            SettingsRow::ExtraFormats => settings_line(
+                &theme,
+                "Extra formats",
+                if app.prefs.extra_formats {
+                    "on · video containers".to_string()
+                } else {
+                    "off".to_string()
+                },
+                is_selected,
+            ),
             SettingsRow::Watch => settings_line(
                 &theme,
                 "Watch folders",
@@ -1981,6 +2007,30 @@ fn draw_settings_overlay(frame: &mut Frame, area: Rect, app: &App, selected: usi
     let data_dir = app.paths.data_dir.to_string_lossy();
     let data = truncate_chars(&display_folder(&data_dir), 60);
     lines.push(Line::from(Span::styled(data, theme.muted())));
+    let hd = if app.cover.hd_available() {
+        format!("HD covers: {} ✓", app.cover.hd_protocol_label())
+    } else {
+        "HD covers: not supported by this terminal (ascii/pixel only)".to_string()
+    };
+    lines.push(Line::from(Span::styled(
+        truncate_chars(&hd, 68),
+        if app.cover.hd_available() {
+            theme.muted()
+        } else {
+            Style::new().fg(theme.warn)
+        },
+    )));
+    lines.push(Line::from(Span::styled(
+        truncate_chars(&format!("Log: {}", app.paths.log.display()), 68),
+        theme.muted(),
+    )));
+    lines.push(Line::from(Span::styled(
+        truncate_chars(
+            &format!("Backups: {}", app.paths.data_dir.join("backups").display()),
+            68,
+        ),
+        theme.muted(),
+    )));
     if let Some(error) = app.prefs.error.as_deref() {
         lines.push(Line::from(Span::styled(
             truncate_chars(error, 60),
@@ -2145,7 +2195,11 @@ fn leader_lines(theme: &Theme) -> Vec<Line<'static>> {
             Span::styled("jump to a view or playlist", theme.muted()),
         ]),
         Line::from(vec![Span::styled(
-            "/ search   : command   ? help",
+            "/ search   : command   ? help   S settings",
+            theme.muted(),
+        )]),
+        Line::from(vec![Span::styled(
+            ":stop pause scan   :resume continue   :cancel abort",
             theme.muted(),
         )]),
         Line::from(vec![Span::styled(
@@ -2304,12 +2358,20 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
     key!("] / [", "seek +5 / -5 seconds");
     key!("+ / -", "volume up / down");
     key!("M", "mute toggle");
+    key!(
+        "session",
+        "last track, queue, position, volume and modes restore on start"
+    );
 
     section!("COVER ART");
     key!("v", "motion: static / spin / disc");
     key!("V", "art: ascii / pixel / hd");
     key!("pane", "Details shows from 100 columns");
     key!("equalizer", "live playback spectrum in Details");
+    key!(
+        "no HD",
+        "a startup warning appears when the terminal has no kitty/sixel/iTerm2"
+    );
 
     section!("TRACK ACTIONS");
     key!("Enter", "open actions for the selected track");
@@ -2349,6 +2411,24 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
     key!(":scan", "import new or changed files");
     key!(":analyze", "analyze tracks missing audio features");
     key!(":analyze!", "re-analyze every track (slow)");
+    key!(
+        ":stop",
+        "pause the scan/analysis (or stop playback when idle)"
+    );
+    key!(":resume", "continue a paused scan or paused playback");
+    key!(
+        ":cancel",
+        "abort the scan/analysis and keep the existing library"
+    );
+    key!(
+        ":formats on|off",
+        "scan video containers such as mp4/mkv for audio"
+    );
+    key!("Tab in picker", "complete the typed folder path");
+    key!(
+        "BackTab in picker",
+        "return from the path field to the tree"
+    );
 
     section!("MOUSE");
     key!("wheel", "scroll the list viewport");
@@ -2365,17 +2445,36 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
         "open the folder picker (type a path or browse)"
     );
     key!("d in Settings", "remove the selected folder from the cache");
+    key!(
+        "Extra formats",
+        "play audio from mp4/mkv/webm and other containers"
+    );
     key!("5 10 20 30 60", "animation frame rate");
     key!(":fps [MODE]", "show or set the frame rate");
     key!("t", "cycle theme: auto / dark / light");
 
     section!("APPLICATION");
     key!(":", "command line");
+    key!("S", "open settings (also listed in the bottom bar)");
     key!(":w", "save library, playlists and folders");
     key!(":reload", "reload shared data from disk");
     key!(":q", "quit gbonds (the only in-app exit)");
     key!("close window", "quit from the terminal");
     key!("?", "close this help");
+    key!(
+        "logs",
+        "gbonds.log and analysis.log rotate at 2 MB (3 old copies)"
+    );
+    key!(
+        "backups",
+        "JSON stores are copied once a day to data/backups"
+    );
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Russian ЙЦУКЕН layout is supported for shortcuts; text fields keep Cyrillic.",
+        theme.muted(),
+    )));
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
